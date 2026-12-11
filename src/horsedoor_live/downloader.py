@@ -104,12 +104,14 @@ def download_runtime_artifact(
     expected_sha256: str,
     *,
     base_dir: Path | None = None,
+    subdir: str | None = None,
     on_progress: ProgressCallback | None = None,
 ) -> Path:
     """Download a SHA-256 pinned runtime archive into %LOCALAPPDATA%\\HorseDoorLive\\runtime."""
+    dest_dir = get_runtime_dir(base_dir) / subdir if subdir else get_runtime_dir(base_dir)
     return download_pinned_file(
         url,
-        get_runtime_dir(base_dir),
+        dest_dir,
         filename,
         expected_sha256,
         label="speech runtime",
@@ -123,12 +125,14 @@ def download_model_artifact(
     expected_sha256: str,
     *,
     base_dir: Path | None = None,
+    subdir: str | None = None,
     on_progress: ProgressCallback | None = None,
 ) -> Path:
     """Download a SHA-256 pinned speech model into %LOCALAPPDATA%\\HorseDoorLive\\models."""
+    dest_dir = get_models_dir(base_dir) / subdir if subdir else get_models_dir(base_dir)
     return download_pinned_file(
         url,
-        get_models_dir(base_dir),
+        dest_dir,
         filename,
         expected_sha256,
         label="speech model",

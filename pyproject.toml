@@ -1,11 +1,13 @@
 [project]
 name = "horsedoor-live"
-version = "0.1.0"
+version = "0.2.0"
 description = "Windows tray app for live Twitch captions and OBS stream snapshots"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"
 dependencies = [
+    "ctranslate2==4.9.2",
+    "faster-whisper==1.2.1",
     "keyring>=25.0.0",
     "numpy>=2.0.0",
     "pillow>=10.4.0",
