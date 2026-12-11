@@ -1,0 +1,245 @@
+"""WASAPI microphone capture and 16 kHz mono resampling."""
+
+from __future__ import annotations
+
+import logging
+import threading
+from collections import deque
+from dataclasses import dataclass
+from typing import Any, Callable, Protocol
+
+import numpy as np
+import sounddevice as sd
+
+from ..constants import TARGET_SAMPLE_RATE
+
+logger = logging.getLogger("horsedoor_live.mic")
+
+
+class AudioStreamProtocol(Protocol):
+    """Minimal audio stream interface satisfied by sounddevice.InputStream and test fakes."""
+
+    def start(self) -> None: ...
+    def stop(self) -> None: ...
+    def close(self) -> None: ...
+
+
+@dataclass(frozen=True)
+class AudioDeviceInfo:
+    """Metadata for a selectable microphone device."""
+
+    name: str
+    index: int
+    sample_rate: int
+    channels: int
+    is_default: bool
+
+
+def _find_wasapi_hostapi_index() -> int | None:
+    try:
+        hostapis = sd.query_hostapis()
+    except Exception:
+        return None
+    for idx, api in enumerate(hostapis):
+        name = str(api.get("name", ""))
+        if "WASAPI" in name.upper():
+            return idx
+    return None
+
+
+def list_wasapi_input_devices() -> list[AudioDeviceInfo]:
+    """Return available WASAPI input devices (or fallback input devices if unavailable)."""
+    try:
+        devices = sd.query_devices()
+        hostapis = sd.query_hostapis()
+    except Exception as exc:
+        logger.warning("Failed to query audio devices (%s)", type(exc).__name__)
+        return []
+
+    wasapi_idx = _find_wasapi_hostapi_index()
+    default_input_idx = None
+    if wasapi_idx is not None and 0 <= wasapi_idx < len(hostapis):
+        default_input_idx = hostapis[wasapi_idx].get("default_input_device")
+    else:
+        try:
+            default_pair = sd.default.device
+            if isinstance(default_pair, (list, tuple)) and len(default_pair) >= 1:
+                default_input_idx = default_pair[0]
+        except Exception:
+            default_input_idx = None
+
+    results: list[AudioDeviceInfo] = []
+    for idx, dev in enumerate(devices):
+        max_in = int(dev.get("max_input_channels", 0) or 0)
+        if max_in <= 0:
+            continue
+        if wasapi_idx is not None and dev.get("hostapi") != wasapi_idx:
+            continue
+        results.append(
+            AudioDeviceInfo(
+                name=str(dev.get("name", f"Device {idx}")),
+                index=idx,
+                sample_rate=int(round(float(dev.get("default_samplerate", TARGET_SAMPLE_RATE) or TARGET_SAMPLE_RATE))),
+                channels=min(max_in, 2),
+                is_default=(idx == default_input_idx),
+            )
+        )
+    return results
+
+
+def resample_to_16k_mono(samples: np.ndarray, source_rate: int) -> np.ndarray:
+    """Convert raw PCM frames to 16 kHz mono float32 in [-1.0, 1.0]."""
+    arr = np.asarray(samples, dtype=np.float32)
+    if arr.size == 0:
+        return np.zeros(0, dtype=np.float32)
+    if arr.ndim == 2:
+        mono = arr[:, 0] if arr.shape[1] == 1 else np.mean(arr, axis=1, dtype=np.float32)
+    else:
+        mono = arr.reshape(-1)
+
+    if source_rate <= 0 or source_rate == TARGET_SAMPLE_RATE or mono.size < 2:
+        return np.ascontiguousarray(mono, dtype=np.float32)
+
+    target_len = max(1, int(round(mono.size * TARGET_SAMPLE_RATE / float(source_rate))))
+    src_positions = np.linspace(0.0, float(mono.size - 1), num=mono.size, dtype=np.float64)
+    dst_positions = np.linspace(0.0, float(mono.size - 1), num=target_len, dtype=np.float64)
+    resampled = np.interp(dst_positions, src_positions, mono.astype(np.float64))
+    return np.ascontiguousarray(resampled, dtype=np.float32)
+
+
+class MicCapture:
+    """Controls the physical microphone stream and feeds 16 kHz mono chunks."""
+
+    def __init__(
+        self,
+        target_sample_rate: int = TARGET_SAMPLE_RATE,
+        block_duration_ms: int = 100,
+        stream_factory: Callable[..., AudioStreamProtocol] | None = None,
+        device_lister: Callable[[], list[AudioDeviceInfo]] | None = None,
+    ) -> None:
+        self._target_sample_rate = target_sample_rate
+        self._block_duration_ms = block_duration_ms
+        self._stream_factory = stream_factory
+        self._device_lister = device_lister or list_wasapi_input_devices
+
+        self._lock = threading.RLock()
+        self._stream: AudioStreamProtocol | None = None
+        self._is_open = False
+        self._source_rate = target_sample_rate
+        self._buffer: deque[np.ndarray] = deque(maxlen=64)
+        self._on_chunk: Callable[[np.ndarray], None] | None = None
+        self._device_index: int | None = None
+
+    @property
+    def is_open(self) -> bool:
+        with self._lock:
+            return self._is_open and self._stream is not None
+
+    @property
+    def buffered_chunks(self) -> int:
+        with self._lock:
+            return len(self._buffer)
+
+    def _resolve_device(self, device_id: str | None) -> AudioDeviceInfo | None:
+        devices = self._device_lister()
+        if not devices:
+            return None
+        if device_id:
+            for dev in devices:
+                if dev.name == device_id or str(dev.index) == str(device_id):
+                    return dev
+        for dev in devices:
+            if dev.is_default:
+                return dev
+        return devices[0]
+
+    def open(self, device_id: str | None, on_chunk: Callable[[np.ndarray], None]) -> None:
+        """Open the WASAPI capture stream and begin forwarding 16 kHz mono chunks."""
+        self.close()
+        with self._lock:
+            resolved = self._resolve_device(device_id)
+            source_rate = resolved.sample_rate if resolved is not None else self._target_sample_rate
+            channels = 1
+            device_index = resolved.index if resolved is not None else None
+            blocksize = max(160, int(round(source_rate * self._block_duration_ms / 1000.0)))
+
+            self._source_rate = source_rate
+            self._device_index = device_index
+            self._on_chunk = on_chunk
+            self._buffer.clear()
+
+            def _audio_callback(indata: np.ndarray, _frames: int, _time_info: Any, status: Any) -> None:
+                if status:
+                    logger.debug("Audio input status flags raised")
+                with self._lock:
+                    if not self._is_open:
+                        return
+                    chunk = resample_to_16k_mono(indata, self._source_rate)
+                    if chunk.size == 0:
+                        return
+                    self._buffer.append(chunk)
+                    cb = self._on_chunk
+                if cb is not None:
+                    # Pop immediately while still open so normal processing drains the buffer.
+                    with self._lock:
+                        if not self._is_open:
+                            self._buffer.clear()
+                            return
+                        drained = self._buffer.popleft() if self._buffer else None
+                    if drained is not None:
+                        cb(drained)
+
+            if self._stream_factory is not None:
+                stream = self._stream_factory(
+                    samplerate=source_rate,
+                    blocksize=blocksize,
+                    device=device_index,
+                    channels=channels,
+                    dtype="float32",
+                    callback=_audio_callback,
+                )
+            else:
+                stream = sd.InputStream(
+                    samplerate=source_rate,
+                    blocksize=blocksize,
+                    device=device_index,
+                    channels=channels,
+                    dtype="float32",
+                    callback=_audio_callback,
+                )
+
+            self._stream = stream
+            self._is_open = True
+            try:
+                stream.start()
+            except Exception:
+                self._is_open = False
+                self._stream = None
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+                raise
+            logger.info("Microphone stream opened (rate=%d)", source_rate)
+
+    def close(self) -> None:
+        """Immediately stop and close the microphone stream and drop any buffered audio."""
+        with self._lock:
+            was_open = self._is_open or self._stream is not None
+            self._is_open = False
+            self._on_chunk = None
+            self._buffer.clear()
+            stream = self._stream
+            self._stream = None
+
+        if stream is not None:
+            try:
+                stream.stop()
+            except Exception:
+                pass
+            try:
+                stream.close()
+            except Exception:
+                pass
+            if was_open:
+                logger.info("Microphone stream closed and buffered audio dropped")

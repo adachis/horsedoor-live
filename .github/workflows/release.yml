@@ -1,0 +1,40 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Install dependencies
+        run: uv sync --frozen
+
+      - name: Run Python tests
+        run: uv run pytest -q
+
+      - name: Build release bundle
+        env:
+          RELEASE_VERSION: ${{ github.ref_name }}
+        run: uv run python scripts/build_release.py
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $ver = $tag.TrimStart("v")
+          $zip = "dist/HorseDoorLive-$ver-win64.zip"
+          gh release create $tag $zip dist/SHA256SUMS.txt --title "HorseDoor Live $tag" --generate-notes
