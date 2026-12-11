@@ -258,6 +258,10 @@ class WhisperEngine(SpeechEngine):
         self._state_lock = threading.RLock()
         self._model_lock = threading.RLock()
         self._stop_event = threading.Event()
+        # Held while the microphone is opened or closed, so a stop() that lands while the
+        # model is still loading can never be followed by start() opening the microphone.
+        self._mic_lock = threading.RLock()
+        self._run_token: object | None = None
         self._worker_thread: threading.Thread | None = None
         self._audio_queue: queue.Queue[np.ndarray] = queue.Queue(maxsize=self._max_queue_chunks)
 
@@ -394,11 +398,28 @@ class WhisperEngine(SpeechEngine):
             self._clear_utterance_buffers()
             self._drain_queue()
             self._audio_queue = queue.Queue(maxsize=self._max_queue_chunks)
+            run_token = object()
+            self._run_token = run_token
 
         model, active_device, active_key = self._load_model_with_fallback()
         vad = self._vad_factory()
         vad.reset()
 
+        self._mic_lock.acquire()
+        try:
+            with self._state_lock:
+                still_live = self._run_token is run_token and not self._stop_event.is_set()
+            if not still_live:
+                # The stream ended while the model loaded.  Drop it and leave the mic closed.
+                del model
+                gc.collect()
+                logger.info("Stream ended while the speech model loaded; microphone left closed")
+                return
+            self._start_loaded(model, vad, active_device, active_key, device_id)
+        finally:
+            self._mic_lock.release()
+
+    def _start_loaded(self, model, vad, active_device: str, active_key: str, device_id: str | None) -> None:
         with self._model_lock:
             self._model = model
         with self._state_lock:
@@ -422,8 +443,11 @@ class WhisperEngine(SpeechEngine):
 
     def stop(self) -> None:
         """Close the mic, drop buffered audio, emit final only if already transcribed, and unload."""
-        self._stop_event.set()
-        self._mic.close()
+        with self._mic_lock:
+            with self._state_lock:
+                self._run_token = None
+            self._stop_event.set()
+            self._mic.close()
         self._drain_queue()
 
         with self._state_lock:

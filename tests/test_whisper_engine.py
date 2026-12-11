@@ -705,3 +705,38 @@ def test_silero_vad_detector_and_wav_reader(tmp_path):
     audio, dur = read_wav_as_16k_mono(wav_path)
     assert audio.dtype == np.float32
     assert abs(dur - 0.5) < 0.01
+
+
+def test_stop_during_model_load_never_opens_the_microphone(tmp_path):
+    """The stream ends while the model is still loading: the mic must stay closed."""
+    streams: list[FakeAudioStream] = []
+    mic = MicCapture(stream_factory=lambda **kw: streams.append(FakeAudioStream(**kw)) or streams[-1], device_lister=lambda: [])
+    assets = _make_offline_assets(tmp_path, gpu=False)
+    loading = threading.Event()
+    release = threading.Event()
+    model = FakeWhisperModel(["never"])
+
+    def slow_loader(*_args):
+        loading.set()
+        assert release.wait(5.0)
+        return model
+
+    engine = WhisperEngine(
+        mic_capture=mic,
+        asset_manager=assets,
+        captions_mode="small",
+        model_loader=slow_loader,
+        vad_factory=lambda: LevelVad(0.05),
+        cpu_interim_interval_s=999.0,
+    )
+    starter = threading.Thread(target=engine.start, args=(None,))
+    starter.start()
+    assert loading.wait(5.0)
+    engine.stop()
+    release.set()
+    starter.join(5.0)
+    assert not starter.is_alive()
+    assert streams == []
+    assert not mic.is_open
+    assert engine._model is None
+    assert engine._worker_thread is None
