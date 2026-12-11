@@ -21,6 +21,18 @@ from .constants import (
     get_settings_path,
 )
 
+VALID_CAPTIONS_MODES = ("large", "small", "off")
+DEFAULT_CAPTIONS_MODE = "large"
+
+
+def normalize_captions_mode(value: object) -> str:
+    """Normalize a captions mode setting to 'large', 'small', or 'off'."""
+    if isinstance(value, str):
+        cleaned = value.strip().lower()
+        if cleaned in VALID_CAPTIONS_MODES:
+            return cleaned
+    return DEFAULT_CAPTIONS_MODE
+
 
 class KeyringProtocol(Protocol):
     """Minimal keyring interface for dependency injection and testing."""
@@ -71,6 +83,7 @@ class Settings:
     relay_url: str = DEFAULT_RELAY_URL
     obs_url: str = DEFAULT_OBS_URL
     first_run_completed: bool = False
+    captions_mode: str = DEFAULT_CAPTIONS_MODE
 
     def effective_relay_url(self) -> str:
         """Return the configured relay URL or the production default."""
@@ -128,6 +141,7 @@ def load_settings(path: Path | None = None) -> Settings:
         relay_url=str(raw.get("relay_url") or DEFAULT_RELAY_URL),
         obs_url=str(raw.get("obs_url") or DEFAULT_OBS_URL),
         first_run_completed=bool(raw.get("first_run_completed", False)),
+        captions_mode=normalize_captions_mode(raw.get("captions_mode")),
     )
 
 

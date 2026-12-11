@@ -7,10 +7,29 @@ from tkinter import ttk
 from typing import Callable
 
 from ..constants import DEFAULT_RELAY_URL
-from ..settings import SecretStore, Settings
+from ..settings import SecretStore, Settings, normalize_captions_mode
 from ..speech.capture import AudioDeviceInfo, list_wasapi_input_devices
 
 SYSTEM_DEFAULT_LABEL = "System default"
+
+CAPTIONS_MODE_CHOICES: tuple[tuple[str, str], ...] = (
+    ("large", "Large (best)"),
+    ("small", "Small (uses less graphics memory)"),
+    ("off", "Off"),
+)
+_CAPTIONS_MODE_TO_LABEL: dict[str, str] = dict(CAPTIONS_MODE_CHOICES)
+_CAPTIONS_LABEL_TO_MODE: dict[str, str] = {label: mode for mode, label in CAPTIONS_MODE_CHOICES}
+
+
+def captions_mode_to_label(mode: str) -> str:
+    """Return the display label for a stored captions_mode value."""
+    normalized = normalize_captions_mode(mode)
+    return _CAPTIONS_MODE_TO_LABEL[normalized]
+
+
+def captions_label_to_mode(label: str) -> str:
+    """Return the stored captions_mode value for a display label."""
+    return _CAPTIONS_LABEL_TO_MODE.get(label, "large")
 
 
 def _entry_box(parent: tk.Widget) -> tk.Frame:
@@ -52,6 +71,8 @@ def open_settings_window(
     on_save: Callable[[Settings], None] | None = None,
     device_lister: Callable[[], list[AudioDeviceInfo]] = list_wasapi_input_devices,
     *,
+    speech_status_text: str | None = None,
+    subscribe_speech_status: Callable[[Callable[[str], None]], Callable[[], None]] | None = None,
     on_ready: Callable[[tk.Tk], None] | None = None,
     auto_close_ms: int | None = None,
 ) -> Settings | None:
@@ -223,6 +244,55 @@ def open_settings_window(
     )
     mic_combo.pack(fill="x", ipady=4, pady=(0, 16))
 
+    # Captions setting
+    captions_label = tk.Label(
+        container,
+        text="Captions",
+        font=font_label,
+        fg="#1F2328",
+        bg="#F5F6F8",
+        anchor="w",
+    )
+    captions_label.pack(fill="x", pady=(0, 8))
+    _add_tooltip(
+        captions_label,
+        "Large uses about 1.6 GB graphics memory; Small uses about 1 GB; Off never opens the microphone.",
+        font_hint,
+    )
+
+    captions_var = tk.StringVar(value=captions_mode_to_label(settings.captions_mode))
+    captions_combo = ttk.Combobox(
+        container,
+        textvariable=captions_var,
+        values=[label for _, label in CAPTIONS_MODE_CHOICES],
+        state="readonly",
+        font=font_body,
+        width=46,
+    )
+    captions_combo.pack(fill="x", ipady=4, pady=(0, 8))
+
+    speech_status_var = tk.StringVar(value=speech_status_text or "Speech status unavailable")
+    speech_status_label = tk.Label(
+        container,
+        textvariable=speech_status_var,
+        font=font_body,
+        fg="#57606A",
+        bg="#F5F6F8",
+        anchor="w",
+    )
+    speech_status_label.pack(fill="x", pady=(0, 16))
+
+    unsubscribe_status: list[Callable[[], None] | None] = [None]
+    if subscribe_speech_status is not None:
+        def _on_status_update(new_text: str) -> None:
+            try:
+                if root.winfo_exists():
+                    root.after(0, lambda: speech_status_var.set(new_text))
+            except tk.TclError:
+                pass
+
+        unsubscribe_status[0] = subscribe_speech_status(_on_status_update)
+
     # Relay URL
     tk.Label(
         container,
@@ -266,9 +336,19 @@ def open_settings_window(
     btn_row = tk.Frame(container, bg="#F5F6F8")
     btn_row.pack(fill="x")
 
+    def _cleanup_and_destroy() -> None:
+        if unsubscribe_status[0] is not None:
+            try:
+                unsubscribe_status[0]()
+            except Exception:
+                pass
+            unsubscribe_status[0] = None
+        if root.winfo_exists():
+            root.destroy()
+
     def _on_cancel() -> None:
         result[0] = None
-        root.destroy()
+        _cleanup_and_destroy()
 
     def _on_save() -> None:
         secrets.set_relay_token(token_var.get())
@@ -280,11 +360,14 @@ def open_settings_window(
             relay_url=relay_url_var.get().strip() or DEFAULT_RELAY_URL,
             obs_url=settings.effective_obs_url(),
             first_run_completed=True,
+            captions_mode=captions_label_to_mode(captions_var.get()),
         )
         result[0] = updated
         if on_save is not None:
             on_save(updated)
-        root.destroy()
+        _cleanup_and_destroy()
+
+    root.protocol("WM_DELETE_WINDOW", _on_cancel)
 
     save_btn = tk.Button(
         btn_row,

@@ -7,13 +7,22 @@ import logging
 import sys
 import threading
 import time
+import wave
 from pathlib import Path
 from typing import Callable
 
 import numpy as np
 
 from . import __version__
-from .constants import UPDATE_CHECK_INTERVAL_SECONDS, get_app_data_dir, get_app_versions_dir, get_launcher_path, get_logs_dir
+from .constants import (
+    BACKOFF_MAX_SECONDS,
+    UPDATE_CHECK_INTERVAL_SECONDS,
+    get_app_data_dir,
+    get_app_versions_dir,
+    get_launcher_path,
+    get_logs_dir,
+    get_settings_path,
+)
 from .logging_setup import configure_logging
 from .obs_client import ObsClient
 from .privacy_gate import LiveGate
@@ -21,11 +30,13 @@ from .relay_client import RelayClient
 from .screenshot_worker import ScreenshotWorker
 from .settings import SecretStore, Settings, load_settings, needs_first_run_setup, save_settings
 from .shortcuts import sync_startup_shortcut
+from .speech.assets import SpeechAssetManager, format_speech_ready_status
 from .speech.base import SpeechEngine
-from .speech.capture import MicCapture
+from .speech.capture import MicCapture, resample_to_16k_mono
 from .speech.fake_engine import FakeSpeechEngine
-from .speech.none_engine import NoSpeechEngine
 from .speech.filter import CaptionPipeline
+from .speech.none_engine import NoSpeechEngine
+from .speech.whisper_engine import WhisperEngine
 from .ui.settings_window import open_settings_window
 from .ui.tray import TrayController
 from .updater import Updater, install_self_from_bundle
@@ -56,12 +67,16 @@ class _SelfTestStream:
 
 def run_self_test() -> int:
     """Headless self-test: check imports and run FakeSpeechEngine through CaptionPipeline."""
+    import ctranslate2  # noqa: F401
+    import faster_whisper  # noqa: F401
     import keyring  # noqa: F401
+    import onnxruntime  # noqa: F401
     import PIL.Image  # noqa: F401
     import pystray  # noqa: F401
     import simpleobsws  # noqa: F401
     import sounddevice  # noqa: F401
     import tkinter  # noqa: F401
+    import tokenizers  # noqa: F401
     import websockets  # noqa: F401
 
     emitted: list[tuple[str, int, str]] = []
@@ -127,6 +142,134 @@ def run_self_test() -> int:
     return 0
 
 
+def read_wav_as_16k_mono(wav_path: Path) -> tuple[np.ndarray, float]:
+    """Read a PCM WAV file and convert it to 16 kHz mono float32."""
+    with wave.open(str(wav_path), "rb") as wf:
+        channels = wf.getnchannels()
+        sampwidth = wf.getsampwidth()
+        framerate = wf.getframerate()
+        nframes = wf.getnframes()
+        raw = wf.readframes(nframes)
+
+    if sampwidth == 1:
+        data = (np.frombuffer(raw, dtype=np.uint8).astype(np.float32) - 128.0) / 128.0
+    elif sampwidth == 2:
+        data = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+    elif sampwidth == 3:
+        b = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 3)
+        signed = (
+            b[:, 0].astype(np.int32)
+            | (b[:, 1].astype(np.int32) << 8)
+            | (b[:, 2].astype(np.int32) << 16)
+        )
+        signed = np.where(signed & 0x800000, signed - 0x1000000, signed)
+        data = signed.astype(np.float32) / 8388608.0
+    elif sampwidth == 4:
+        data = np.frombuffer(raw, dtype=np.int32).astype(np.float32) / 2147483648.0
+    else:
+        raise ValueError(f"Unsupported WAV sample width: {sampwidth} bytes")
+
+    if channels > 1:
+        data = data.reshape(-1, channels)
+
+    audio_16k = resample_to_16k_mono(data, framerate)
+    duration_s = float(audio_16k.size) / 16000.0
+    return audio_16k, duration_s
+
+
+def run_speech_self_test(
+    wav_path: Path,
+    *,
+    base_dir: Path | None = None,
+    model_override: str | None = None,
+    device: str = "auto",
+    allow_cpu_small_fallback: bool = True,
+) -> int:
+    """Load the configured Whisper model, transcribe a WAV via a fake mic, and print finals."""
+    if not wav_path.is_file():
+        print(f"Speech self-test WAV not found: {wav_path}", file=sys.stderr)
+        return 2
+
+    configure_logging(logs_dir=get_logs_dir(base_dir), enable_file=False)
+    settings = load_settings(get_settings_path(base_dir))
+    mode = model_override or settings.captions_mode
+    if mode == "off":
+        mode = "large"
+
+    assets = SpeechAssetManager(
+        base_dir=base_dir,
+        on_status=lambda msg: print(f"[status] {msg}", flush=True),
+    )
+    if device == "cpu" and mode in ("large", "large-v3-turbo"):
+        assets.ensure_model("large")
+    else:
+        assets.prepare_for_captions(mode)
+
+    audio_16k, duration_s = read_wav_as_16k_mono(wav_path)
+    if audio_16k.size == 0:
+        print("Speech self-test WAV has no audio samples", file=sys.stderr)
+        return 3
+
+    streams: list[_SelfTestStream] = []
+
+    def _stream_factory(**kwargs):
+        stream = _SelfTestStream(**kwargs)
+        streams.append(stream)
+        return stream
+
+    mic = MicCapture(stream_factory=_stream_factory, device_lister=lambda: [])
+    interims: list[tuple[int, str]] = []
+    finals: list[tuple[int, str]] = []
+
+    engine = WhisperEngine(
+        mic_capture=mic,
+        asset_manager=assets,
+        captions_mode=mode,
+        device=device,
+        allow_cpu_small_fallback=allow_cpu_small_fallback,
+        on_interim=lambda uid, txt: interims.append((uid, txt)),
+        on_final=lambda uid, txt: finals.append((uid, txt)),
+    )
+
+    t0 = time.monotonic()
+    engine.start(None)
+    if not mic.is_open or not streams:
+        engine.stop()
+        print("Fake mic failed to open during speech self-test", file=sys.stderr)
+        return 4
+
+    chunk_size = 1600  # 100 ms at 16 kHz
+    for idx in range(0, audio_16k.size, chunk_size):
+        streams[0].push(audio_16k[idx : idx + chunk_size])
+        time.sleep(0.01)
+
+    # Push 1.0 s of trailing silence so Silero VAD closes the final utterance.
+    silence = np.zeros(chunk_size, dtype=np.float32)
+    for _ in range(10):
+        streams[0].push(silence)
+        time.sleep(0.01)
+
+    deadline = time.monotonic() + 120.0
+    while time.monotonic() < deadline:
+        if engine.queued_chunks == 0 and not engine._utterance_frames:
+            break
+        time.sleep(0.05)
+
+    # Allow any in-flight final emission to finish before stopping.
+    time.sleep(0.1)
+    engine.stop()
+    elapsed_s = time.monotonic() - t0
+    rtf = elapsed_s / max(0.05, duration_s)
+
+    print(
+        f"Speech self-test complete: mode={mode} duration={duration_s:.2f}s "
+        f"elapsed={elapsed_s:.2f}s rtf={rtf:.3f} finals={len(finals)} interims={len(interims)}"
+    )
+    for uid, txt in finals:
+        print(f"FINAL [{uid}]: {txt}")
+    return 0
+
+
 class HorseDoorApp:
     """Coordinates background networking, privacy gate, speech engine, updater, and tray UI."""
 
@@ -136,6 +279,7 @@ class HorseDoorApp:
         base_dir: Path | None = None,
         secrets: SecretStore | None = None,
         speech_engine_factory: Callable[[MicCapture], SpeechEngine] | None = None,
+        asset_manager: SpeechAssetManager | None = None,
     ) -> None:
         self._base_dir = base_dir
         self._settings_path = (get_app_data_dir(base_dir) / "settings.json")
@@ -145,18 +289,32 @@ class HorseDoorApp:
         self._settings: Settings = load_settings(self._settings_path)
         self._secrets: SecretStore = secrets if secrets is not None else SecretStore()
         self._settings_lock = threading.Lock()
+        self._speech_engine_factory = speech_engine_factory
+
+        self._speech_status_lock = threading.Lock()
+        self._speech_status_listeners: list[Callable[[str], None]] = []
+        self._speech_status = "Speech off" if self._settings.captions_mode == "off" else "Speech initializing"
+
+        self._assets = asset_manager if asset_manager is not None else SpeechAssetManager(
+            base_dir=self._base_dir,
+            on_status=self._on_speech_status,
+        )
+        if asset_manager is not None:
+            self._assets.set_status_callback(self._on_speech_status)
 
         self._gate = LiveGate()
         self._mic = MicCapture()
         self._engine: SpeechEngine = (
             speech_engine_factory(self._mic)
             if speech_engine_factory is not None
-            else NoSpeechEngine()
+            else self._build_speech_engine(self._settings.captions_mode)
         )
 
         self._loop: asyncio.AbstractEventLoop | None = None
         self._async_thread: threading.Thread | None = None
         self._stop_requested = threading.Event()
+        self._speech_wakeup: asyncio.Event | None = None
+        self._pending_live_start = False
 
         self._relay = RelayClient(
             gate=self._gate,
@@ -188,6 +346,8 @@ class HorseDoorApp:
             on_quit=self.shutdown,
             logs_dir=self._logs_dir,
         )
+        self._refresh_initial_speech_status()
+        self._tray.set_speech_status(self._get_speech_status())
         self._updater = Updater(
             gate=self._gate,
             current_version=__version__,
@@ -202,6 +362,70 @@ class HorseDoorApp:
             on_exit_live=self._on_exit_live,
             on_state_change=self._on_gate_change,
         )
+
+    def _build_speech_engine(self, captions_mode: str) -> SpeechEngine:
+        if captions_mode == "off":
+            return NoSpeechEngine()
+        return WhisperEngine(
+            mic_capture=self._mic,
+            asset_manager=self._assets,
+            captions_mode=captions_mode,
+            on_status=self._on_speech_status,
+        )
+
+    def _are_speech_assets_ready(self, captions_mode: str) -> bool:
+        if captions_mode == "off":
+            return True
+        if self._assets._gpu_detector():
+            target_key = "small" if captions_mode == "small" else "large"
+            return self._assets.is_cuda_runtime_ready() and self._assets.is_model_ready(target_key)
+        return self._assets.is_model_ready("small")
+
+    def _refresh_initial_speech_status(self) -> None:
+        with self._settings_lock:
+            mode = self._settings.captions_mode
+        if mode == "off":
+            self._on_speech_status("Speech off")
+        elif self._are_speech_assets_ready(mode):
+            gpu = self._assets._gpu_detector()
+            dev = "cuda" if gpu else "cpu"
+            key = "small" if (mode == "small" or not gpu) else "large"
+            self._on_speech_status(format_speech_ready_status(dev, key))
+        else:
+            self._on_speech_status("Speech download pending")
+
+    def _on_speech_status(self, text: str) -> None:
+        with self._speech_status_lock:
+            self._speech_status = text
+            listeners = list(self._speech_status_listeners)
+        if hasattr(self, "_tray"):
+            self._tray.set_speech_status(text)
+        for cb in listeners:
+            try:
+                cb(text)
+            except Exception:
+                pass
+
+    def _get_speech_status(self) -> str:
+        with self._speech_status_lock:
+            return self._speech_status
+
+    def _subscribe_speech_status(self, callback: Callable[[str], None]) -> Callable[[], None]:
+        with self._speech_status_lock:
+            self._speech_status_listeners.append(callback)
+
+        def _unsub() -> None:
+            with self._speech_status_lock:
+                if callback in self._speech_status_listeners:
+                    self._speech_status_listeners.remove(callback)
+
+        return _unsub
+
+    def _wake_speech_prepare(self) -> None:
+        loop = self._loop
+        ev = self._speech_wakeup
+        if loop is not None and ev is not None and loop.is_running():
+            loop.call_soon_threadsafe(ev.set)
 
     def _get_relay_url(self) -> str:
         with self._settings_lock:
@@ -224,14 +448,27 @@ class HorseDoorApp:
     def _on_enter_live(self) -> None:
         with self._settings_lock:
             mic_device = self._settings.mic_device
-        try:
-            self._engine.start(mic_device)
-        except Exception as exc:
-            logger.warning("Failed to start microphone capture (%s)", type(exc).__name__)
+            captions_mode = self._settings.captions_mode
+
+        if (
+            self._speech_engine_factory is None
+            and captions_mode != "off"
+            and isinstance(self._engine, WhisperEngine)
+            and not self._are_speech_assets_ready(captions_mode)
+        ):
+            self._pending_live_start = True
+            self._wake_speech_prepare()
+            logger.info("Speech assets still downloading; deferring caption engine start")
+        else:
+            try:
+                self._engine.start(mic_device)
+            except Exception as exc:
+                logger.warning("Failed to start microphone capture (%s)", type(exc).__name__)
         self._screenshots.wake()
 
     def _on_exit_live(self) -> None:
         t0 = time.monotonic()
+        self._pending_live_start = False
         try:
             self._engine.stop()
         except Exception as exc:
@@ -252,15 +489,43 @@ class HorseDoorApp:
 
         def _apply(updated: Settings) -> None:
             with self._settings_lock:
+                old_mode = self._settings.captions_mode
                 self._settings = updated
             save_settings(updated, self._settings_path)
             target_exe = get_launcher_path(self._base_dir)
             if target_exe.exists():
                 sync_startup_shortcut(updated.start_with_windows, target_exe)
+
+            if self._speech_engine_factory is None and updated.captions_mode != old_mode:
+                try:
+                    self._engine.stop()
+                except Exception:
+                    pass
+                self._engine = self._build_speech_engine(updated.captions_mode)
+                self._engine.set_callbacks(self._pipeline.handle_interim, self._pipeline.handle_final)
+                if updated.captions_mode == "off":
+                    self._pending_live_start = False
+                    self._on_speech_status("Speech off")
+                elif self._gate.is_live:
+                    if self._are_speech_assets_ready(updated.captions_mode):
+                        try:
+                            self._engine.start(updated.mic_device)
+                        except Exception as exc:
+                            logger.warning("Failed to start speech engine (%s)", type(exc).__name__)
+                    else:
+                        self._pending_live_start = True
+                self._wake_speech_prepare()
+
             self._relay.request_reconnect()
             self._obs.request_reconnect()
 
-        open_settings_window(current, self._secrets, on_save=_apply)
+        open_settings_window(
+            current,
+            self._secrets,
+            on_save=_apply,
+            speech_status_text=self._get_speech_status(),
+            subscribe_speech_status=self._subscribe_speech_status,
+        )
 
     def trigger_update_check(self) -> None:
         """Run an out-of-band update check if not live."""
@@ -285,13 +550,52 @@ class HorseDoorApp:
                     return
                 await asyncio.sleep(1.0)
 
+    async def _speech_prepare_loop(self) -> None:
+        retry_delay = 30.0
+        assert self._speech_wakeup is not None
+        while not self._stop_requested.is_set():
+            self._speech_wakeup.clear()
+            with self._settings_lock:
+                mode = self._settings.captions_mode
+                mic_device = self._settings.mic_device
+
+            if mode == "off" or self._speech_engine_factory is not None:
+                if mode == "off":
+                    self._on_speech_status("Speech off")
+                await self._speech_wakeup.wait()
+                continue
+
+            try:
+                await asyncio.to_thread(self._assets.prepare_for_captions, mode)
+                retry_delay = 30.0
+                if self._pending_live_start and self._gate.is_live:
+                    self._pending_live_start = False
+                    await asyncio.to_thread(self._engine.start, mic_device)
+                await self._speech_wakeup.wait()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning(
+                    "Speech asset preparation failed (%s); retrying in %.0fs",
+                    type(exc).__name__,
+                    retry_delay,
+                )
+                self._on_speech_status("Speech download failed; retrying")
+                try:
+                    await asyncio.wait_for(self._speech_wakeup.wait(), timeout=retry_delay)
+                except asyncio.TimeoutError:
+                    pass
+                retry_delay = min(BACKOFF_MAX_SECONDS * 5.0, retry_delay * 2.0)
+
     async def _run_async(self) -> None:
         self._loop = asyncio.get_running_loop()
+        self._speech_wakeup = asyncio.Event()
         tasks = [
             asyncio.create_task(self._relay.run()),
             asyncio.create_task(self._obs.run()),
             asyncio.create_task(self._screenshots.run()),
             asyncio.create_task(self._update_loop()),
+            asyncio.create_task(self._speech_prepare_loop()),
         ]
         try:
             await asyncio.gather(*tasks)

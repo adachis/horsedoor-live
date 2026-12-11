@@ -1,6 +1,6 @@
 # HorseDoor Live
 
-HorseDoor Live is a small Windows system tray app for your streaming PC.  While your Twitch stream is live, it sends periodic OBS program screenshots to the HorseDoor relay.  Live microphone captions come in a later version; until then the app never opens the microphone.
+HorseDoor Live is a small Windows system tray app for your streaming PC.  While your Twitch stream is live, it captions your microphone locally with Whisper (`faster-whisper`) and sends periodic OBS program screenshots to the HorseDoor relay.
 
 ## What it records and when
 
@@ -45,13 +45,23 @@ When the Settings window opens on first run (or anytime from the tray menu -> **
 1. **Relay Token:** Paste the relay token you were given.  This is stored in Windows Credential Manager, never in a plain file.
 2. **OBS Password:** Enter the WebSocket password from OBS **WebSocket Server Settings**.  This is also stored in Windows Credential Manager.
 3. **Microphone:** Pick your streaming microphone (defaults to the Windows default WASAPI input device).
-4. **Start with Windows:** Check this box if you want HorseDoor Live to launch automatically when you sign in to Windows.
-5. Click **Save**.
+4. **Captions:** Choose how captions run while live:
+   - **Large (best):** Uses Whisper `large-v3-turbo` on your NVIDIA GPU (`int8_float16`, about 1.6 GB of VRAM while live, 0 GB when not live).  If CUDA is unavailable or runs out of graphics memory, it falls back automatically to `small.en` on CPU.
+   - **Small (uses less graphics memory):** Uses `small.en` (about 1 GB of VRAM on GPU, or `int8` on CPU) when a game needs the graphics memory.
+   - **Off:** Disables speech recognition; the microphone never opens.
+5. **Start with Windows:** Check this box if you want HorseDoor Live to launch automatically when you sign in to Windows.
+6. Click **Save**.
+
+## Live captions and first-run downloads
+
+- **Voice-activity segmentation:** Silero VAD opens an utterance when speech begins, emits interim captions roughly every 0.8 seconds on GPU (2.0 seconds on CPU when keeping up), and emits a final caption after about 600 ms of silence or 15 seconds of continuous speech.
+- **Model unloading:** Whisper loads when both OBS and Twitch are live and unloads as soon as the stream ends, freeing all VRAM.
+- **First-run downloads:** Speech models and NVIDIA CUDA runtime DLLs are downloaded in the background into `%LOCALAPPDATA%\HorseDoorLive\` with pinned SHA-256 verification (about 2.7 GB total for GPU Large including cuBLAS 12 and cuDNN 9 DLLs, or about 464 MB for CPU Small).
 
 ## Tray icon states
 
-- **Gray:** Not live.  Microphone closed, no screenshots.
-- **Red:** Live.  OBS program screenshot sent every 6 seconds (when the frame changes).  Once captions ship, the microphone is open only in this state.
+- **Gray:** Not live.  Microphone closed, no screenshots, model unloaded.
+- **Red:** Live.  Microphone open (unless Captions is Off) and OBS program screenshot sent every 6 seconds when the frame changes.
 - **Yellow:** Attention needed (for example, OBS is unreachable, the OBS password is wrong, or the relay token was rejected).
 
 Right-click the tray icon to copy the captions overlay URL for OBS, open Settings, check for updates, open the log folder, or quit.

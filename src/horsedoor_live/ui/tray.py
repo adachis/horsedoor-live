@@ -69,14 +69,17 @@ class TrayController:
         self._is_live = False
         self._room: str | None = None
         self._tooltip_override: str | None = None
+        self._speech_status: str | None = None
         self._icons = {state: create_tray_icon(state) for state in TrayState}
         self._icon: pystray.Icon | None = None
 
     def _current_title(self) -> str:
         with self._lock:
             if self._tooltip_override:
-                return self._tooltip_override
-            return f"{APP_DISPLAY_NAME} - {self._status_text}"
+                return self._tooltip_override[:120]
+            if self._speech_status:
+                return f"{APP_DISPLAY_NAME} - {self._status_text} | {self._speech_status}"[:120]
+            return f"{APP_DISPLAY_NAME} - {self._status_text}"[:120]
 
     def _build_menu(self) -> pystray.Menu:
         return pystray.Menu(
@@ -160,6 +163,15 @@ class TrayController:
         """Set or clear a transient download progress tooltip."""
         with self._lock:
             self._tooltip_override = text
+            icon = self._icon
+            title = self._current_title()
+        if icon is not None:
+            icon.title = title
+
+    def set_speech_status(self, text: str | None) -> None:
+        """Update the speech runtime/model status shown in the tray tooltip."""
+        with self._lock:
+            self._speech_status = text
             icon = self._icon
             title = self._current_title()
         if icon is not None:

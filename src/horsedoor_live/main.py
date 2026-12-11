@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-import sys
+from pathlib import Path
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -12,6 +12,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--self-test",
         action="store_true",
         help="Run headless import and fake speech pipeline verification and exit.",
+    )
+    parser.add_argument(
+        "--speech-self-test",
+        metavar="WAV",
+        help="Load the configured speech model, transcribe a WAV via fake mic, and exit.",
     )
     return parser.parse_args(argv)
 
@@ -22,6 +27,11 @@ def main(argv: list[str] | None = None) -> int:
         from .app import run_self_test
 
         return run_self_test()
+
+    if args.speech_self_test:
+        from .app import run_speech_self_test
+
+        return run_speech_self_test(Path(args.speech_self_test))
 
     from .app import HorseDoorApp
 
