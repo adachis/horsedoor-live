@@ -47,8 +47,24 @@ def _find_wasapi_hostapi_index() -> int | None:
     return None
 
 
+_HOSTAPI_PREFERENCE = ("WASAPI", "MME", "DIRECTSOUND")
+
+
+def _hostapi_rank(name: str) -> int | None:
+    """Lower is better; None means never use (WDM-KS and anything unknown)."""
+    upper = name.upper()
+    for rank, key in enumerate(_HOSTAPI_PREFERENCE):
+        if key in upper:
+            return rank
+    return None
+
+
 def list_wasapi_input_devices() -> list[AudioDeviceInfo]:
-    """Return available WASAPI input devices (or fallback input devices if unavailable)."""
+    """Return input devices from the best Windows audio API, one entry per name.
+
+    WASAPI is preferred, then MME, then DirectSound.  WDM-KS is never used:
+    it talks to the driver directly and refuses devices another app holds.
+    """
     try:
         devices = sd.query_devices()
         hostapis = sd.query_hostapis()
@@ -56,24 +72,19 @@ def list_wasapi_input_devices() -> list[AudioDeviceInfo]:
         logger.warning("Failed to query audio devices (%s)", type(exc).__name__)
         return []
 
-    wasapi_idx = _find_wasapi_hostapi_index()
-    default_input_idx = None
-    if wasapi_idx is not None and 0 <= wasapi_idx < len(hostapis):
-        default_input_idx = hostapis[wasapi_idx].get("default_input_device")
-    else:
-        try:
-            default_pair = sd.default.device
-            if isinstance(default_pair, (list, tuple)) and len(default_pair) >= 1:
-                default_input_idx = default_pair[0]
-        except Exception:
-            default_input_idx = None
+    ranks = {idx: _hostapi_rank(str(api.get("name", ""))) for idx, api in enumerate(hostapis)}
+    usable = [r for r in ranks.values() if r is not None]
+    if not usable:
+        return []
+    best_rank = min(usable)
+    best_api = next(idx for idx, r in ranks.items() if r == best_rank)
+    default_input_idx = hostapis[best_api].get("default_input_device")
+    logger.info("Using %s for microphones", hostapis[best_api].get("name"))
 
     results: list[AudioDeviceInfo] = []
     for idx, dev in enumerate(devices):
         max_in = int(dev.get("max_input_channels", 0) or 0)
-        if max_in <= 0:
-            continue
-        if wasapi_idx is not None and dev.get("hostapi") != wasapi_idx:
+        if max_in <= 0 or dev.get("hostapi") != best_api:
             continue
         results.append(
             AudioDeviceInfo(

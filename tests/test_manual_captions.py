@@ -68,3 +68,17 @@ def test_mic_open_falls_back_when_windows_refuses_the_format():
     mic.open(None, lambda _c: None)
     assert tried[-1] == (2, False)
     mic.close()
+
+
+def test_device_list_never_uses_wdm_ks(monkeypatch):
+    from horsedoor_live.speech import capture
+
+    apis = [{"name": "Windows WDM-KS", "default_input_device": 0}, {"name": "MME", "default_input_device": 1}]
+    devs = [
+        {"name": "Microphone (Elgato Wave:3)", "hostapi": 0, "max_input_channels": 1, "default_samplerate": 48000},
+        {"name": "Microphone (Elgato Wave:3)", "hostapi": 1, "max_input_channels": 2, "default_samplerate": 48000},
+    ]
+    monkeypatch.setattr(capture.sd, "query_hostapis", lambda: apis)
+    monkeypatch.setattr(capture.sd, "query_devices", lambda: devs)
+    out = capture.list_wasapi_input_devices()
+    assert [d.index for d in out] == [1] and out[0].is_default
