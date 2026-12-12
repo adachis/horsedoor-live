@@ -16,6 +16,8 @@ import numpy as np
 from . import __version__
 from .constants import (
     BACKOFF_MAX_SECONDS,
+    SETTINGS_BACKUP_INITIAL_DELAY_SECONDS,
+    SETTINGS_BACKUP_INTERVAL_SECONDS,
     UPDATE_CHECK_INTERVAL_SECONDS,
     get_app_data_dir,
     get_app_versions_dir,
@@ -29,6 +31,7 @@ from .privacy_gate import LiveGate
 from .relay_client import RelayClient
 from .screenshot_worker import ScreenshotWorker
 from .settings import SecretStore, Settings, load_settings, needs_first_run_setup, save_settings
+from .settings_backup import SettingsBackupManager
 from .shortcuts import sync_startup_shortcut
 from .speech.assets import SpeechAssetManager, format_speech_ready_status
 from .speech.base import SpeechEngine
@@ -37,6 +40,7 @@ from .speech.fake_engine import FakeSpeechEngine
 from .speech.filter import CaptionPipeline
 from .speech.none_engine import NoSpeechEngine
 from .speech.whisper_engine import WhisperEngine
+from .ui.backups_window import open_backups_window
 from .ui.settings_window import open_settings_window
 from .ui.tray import TrayController
 from .updater import Updater, install_self_from_bundle
@@ -280,6 +284,7 @@ class HorseDoorApp:
         secrets: SecretStore | None = None,
         speech_engine_factory: Callable[[MicCapture], SpeechEngine] | None = None,
         asset_manager: SpeechAssetManager | None = None,
+        backup_manager: SettingsBackupManager | None = None,
     ) -> None:
         self._base_dir = base_dir
         self._settings_path = (get_app_data_dir(base_dir) / "settings.json")
@@ -315,6 +320,16 @@ class HorseDoorApp:
         self._stop_requested = threading.Event()
         self._speech_wakeup: asyncio.Event | None = None
         self._pending_live_start = False
+        self._backups_window_lock = threading.Lock()
+        self._backups_window_open = False
+        self._backup_manager = (
+            backup_manager
+            if backup_manager is not None
+            else SettingsBackupManager(
+                base_dir=self._base_dir,
+                stop_event=self._stop_requested,
+            )
+        )
 
         self._relay = RelayClient(
             gate=self._gate,
@@ -345,6 +360,7 @@ class HorseDoorApp:
             on_check_updates=self.trigger_update_check,
             on_quit=self.shutdown,
             on_toggle_manual=lambda: self._gate.set_manual(not self._gate.manual),
+            on_open_settings_backups=self.open_settings_backups,
             logs_dir=self._logs_dir,
         )
         self._refresh_initial_speech_status()
@@ -528,6 +544,18 @@ class HorseDoorApp:
             subscribe_speech_status=self._subscribe_speech_status,
         )
 
+    def open_settings_backups(self) -> None:
+        """Open the tkinter Settings Backups and rollback dialog."""
+        with self._backups_window_lock:
+            if self._backups_window_open:
+                return
+            self._backups_window_open = True
+        try:
+            open_backups_window(self._backup_manager)
+        finally:
+            with self._backups_window_lock:
+                self._backups_window_open = False
+
     def trigger_update_check(self) -> None:
         """Run an out-of-band update check if not live."""
         if self._gate.is_live:
@@ -577,6 +605,29 @@ class HorseDoorApp:
                     return
                 await asyncio.sleep(1.0)
 
+    async def _backup_loop(
+        self,
+        *,
+        initial_delay_seconds: float = SETTINGS_BACKUP_INITIAL_DELAY_SECONDS,
+        interval_seconds: float = SETTINGS_BACKUP_INTERVAL_SECONDS,
+    ) -> None:
+        remaining = float(initial_delay_seconds)
+        while remaining > 0 and not self._stop_requested.is_set():
+            step = min(1.0, remaining)
+            await asyncio.sleep(step)
+            remaining -= step
+
+        while not self._stop_requested.is_set():
+            try:
+                await asyncio.to_thread(self._backup_manager.backup_all)
+            except Exception as exc:
+                logger.warning("Settings backup round failed (%s)", type(exc).__name__)
+            remaining = float(interval_seconds)
+            while remaining > 0 and not self._stop_requested.is_set():
+                step = min(1.0, remaining)
+                await asyncio.sleep(step)
+                remaining -= step
+
     async def _speech_prepare_loop(self) -> None:
         retry_delay = 30.0
         assert self._speech_wakeup is not None
@@ -622,6 +673,7 @@ class HorseDoorApp:
             asyncio.create_task(self._obs.run()),
             asyncio.create_task(self._screenshots.run()),
             asyncio.create_task(self._update_loop()),
+            asyncio.create_task(self._backup_loop()),
             asyncio.create_task(self._speech_prepare_loop()),
         ]
         try:

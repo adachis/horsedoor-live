@@ -34,6 +34,14 @@ KEYRING_OBS_PASSWORD_KEY = "obs_password"
 
 LOG_DIR_NAME = "logs"
 SETTINGS_FILE_NAME = "settings.json"
+SETTINGS_BACKUPS_DIR_NAME = "settings-backups"
+
+SETTINGS_BACKUP_INITIAL_DELAY_SECONDS = 120.0
+SETTINGS_BACKUP_INTERVAL_SECONDS = 30 * 60.0
+SETTINGS_BACKUP_RETRY_DELAY_SECONDS = 10.0
+SETTINGS_BACKUP_MAX_FILE_BYTES = 20 * 1024 * 1024
+SETTINGS_BACKUP_RETENTION_DAYS = 183
+SETTINGS_BACKUP_MAX_TOTAL_BYTES = 2 * 1024 * 1024 * 1024
 
 
 def get_app_data_dir(base_override: Path | None = None) -> Path:
@@ -54,6 +62,11 @@ def get_settings_path(base_override: Path | None = None) -> Path:
 def get_logs_dir(base_override: Path | None = None) -> Path:
     """Return the directory for diagnostic log files."""
     return get_app_data_dir(base_override) / LOG_DIR_NAME
+
+
+def get_settings_backups_dir(base_override: Path | None = None) -> Path:
+    """Return the directory holding versioned streaming app settings backups."""
+    return get_app_data_dir(base_override) / SETTINGS_BACKUPS_DIR_NAME
 
 
 def get_app_versions_dir(base_override: Path | None = None) -> Path:

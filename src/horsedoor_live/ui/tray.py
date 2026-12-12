@@ -57,12 +57,14 @@ class TrayController:
         on_check_updates: Callable[[], None],
         on_quit: Callable[[], None],
         on_toggle_manual: Callable[[], None] | None = None,
+        on_open_settings_backups: Callable[[], None] | None = None,
         logs_dir: Path | None = None,
     ) -> None:
         self._on_open_settings = on_open_settings
         self._on_check_updates = on_check_updates
         self._on_quit = on_quit
         self._on_toggle_manual = on_toggle_manual
+        self._on_open_settings_backups = on_open_settings_backups
         self._manual = False
         self._logs_dir = logs_dir
 
@@ -105,6 +107,11 @@ class TrayController:
                 lambda _icon, _item: self._dispatch(self._on_check_updates),
                 enabled=lambda _item: not self._get_is_live(),
             ),
+            pystray.MenuItem(
+                "Settings backups...",
+                self._handle_open_settings_backups,
+                visible=self._on_open_settings_backups is not None,
+            ),
             pystray.MenuItem("Open log folder", self._handle_open_logs),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("Quit", self._handle_quit),
@@ -141,6 +148,10 @@ class TrayController:
                 logger.info("Copied captions URL to clipboard")
             except Exception as exc:
                 logger.warning("Failed to copy captions URL (%s)", type(exc).__name__)
+
+    def _handle_open_settings_backups(self, _icon: pystray.Icon, _item: pystray.MenuItem) -> None:
+        if self._on_open_settings_backups is not None:
+            self._dispatch(self._on_open_settings_backups)
 
     def _handle_open_logs(self, _icon: pystray.Icon, _item: pystray.MenuItem) -> None:
         target = self._logs_dir if self._logs_dir is not None else get_logs_dir()
