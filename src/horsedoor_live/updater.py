@@ -9,6 +9,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import urllib.request
 import zipfile
 from dataclasses import dataclass
@@ -232,6 +233,12 @@ class Updater:
         self._release_api_url = release_api_url
         self._on_tooltip = on_tooltip
         self._self_test_runner = self_test_runner
+        # One check at a time: the startup check and the tray's "Check for updates" used to
+        # download and install the same release side by side.
+        self._check_lock = threading.Lock()
+        # The newest version installed by this process.  It stays the running version until
+        # the app restarts, so later checks compare against this instead of reinstalling it.
+        self._installed_version: str | None = None
 
     def _report_tooltip(self, text: str) -> None:
         if self._on_tooltip is not None:
@@ -284,7 +291,20 @@ class Updater:
         """Check for an update, verify SHA-256, install to app/<version>/, and validate.
 
         Returns the newly installed version string, or None if no update was installed.
+        Only one check runs at a time; a call made while another is running returns None.
         """
+        if not self._check_lock.acquire(blocking=False):
+            logger.info("Update check skipped because another check is running")
+            return None
+        try:
+            installed = self._check_and_install()
+        finally:
+            self._check_lock.release()
+        if installed is not None:
+            self._installed_version = installed
+        return installed
+
+    def _check_and_install(self) -> str | None:
         if self._gate.is_live:
             logger.info("Update check skipped because stream is live")
             return None
@@ -295,6 +315,9 @@ class Updater:
 
         if not is_newer_version(release.version, self._current_version):
             logger.info("No update available (current=%s latest=%s)", self._current_version, release.version)
+            return None
+        if self._installed_version is not None and not is_newer_version(release.version, self._installed_version):
+            logger.info("Update %s is already installed and waiting for a restart", self._installed_version)
             return None
 
         if self._gate.is_live:

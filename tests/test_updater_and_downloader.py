@@ -301,3 +301,74 @@ def test_first_install_and_shortcuts(tmp_path):
     assert not (startup / "HorseDoor Live.lnk").exists()
     ensure_start_menu_shortcut(launcher_exe, start_menu_dir=start_menu, creator=fake_shortcut_creator)
     assert (start_menu / "HorseDoor Live.lnk").exists()
+
+
+def _serve_release(serve_dir: Path, srv: _FakeReleaseServer, version: str) -> None:
+    zip_name = f"HorseDoorLive-{version}-win64.zip"
+    data = _make_release_zip(version, f"exe-{version}")
+    (serve_dir / zip_name).write_bytes(data)
+    (serve_dir / "SHA256SUMS.txt").write_text(f"{hashlib.sha256(data).hexdigest()}  {zip_name}\n", encoding="utf-8")
+    (serve_dir / "latest.json").write_text(
+        json.dumps(
+            {
+                "tag_name": f"v{version}",
+                "assets": [
+                    {"name": zip_name, "browser_download_url": f"{srv.base_url}/{zip_name}"},
+                    {"name": "SHA256SUMS.txt", "browser_download_url": f"{srv.base_url}/SHA256SUMS.txt"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+def test_update_check_while_another_runs_downloads_nothing(tmp_path):
+    """The startup check and a tray click at the same time install the release once."""
+    serve_dir = tmp_path / "serve"
+    serve_dir.mkdir()
+    with _FakeReleaseServer(serve_dir) as srv:
+        _serve_release(serve_dir, srv, "0.2.0")
+        entered, proceed = threading.Event(), threading.Event()
+
+        class HeldUpdater(Updater):
+            def fetch_latest_release(self, timeout: float = 15.0):
+                if not entered.is_set():
+                    entered.set()
+                    assert proceed.wait(5)
+                return super().fetch_latest_release(timeout)
+
+        updater = HeldUpdater(
+            gate=LiveGate(),
+            current_version="0.1.0",
+            base_dir=tmp_path / "local",
+            release_api_url=f"{srv.base_url}/latest.json",
+        )
+        results: list[str | None] = []
+        first = threading.Thread(target=lambda: results.append(updater.check_and_install()))
+        first.start()
+        assert entered.wait(5)
+        assert updater.check_and_install() is None
+        proceed.set()
+        first.join(10)
+        assert results == ["0.2.0"]
+        assert [r for r in srv.requests if r.endswith(".zip")] == ["/HorseDoorLive-0.2.0-win64.zip"]
+
+
+def test_update_already_installed_is_not_downloaded_again(tmp_path):
+    """Before the app restarts, a second check doesn't reinstall the same release."""
+    serve_dir = tmp_path / "serve"
+    serve_dir.mkdir()
+    with _FakeReleaseServer(serve_dir) as srv:
+        _serve_release(serve_dir, srv, "0.2.0")
+        updater = Updater(
+            gate=LiveGate(),
+            current_version="0.1.0",
+            base_dir=tmp_path / "local",
+            release_api_url=f"{srv.base_url}/latest.json",
+        )
+        assert updater.check_and_install() == "0.2.0"
+        assert updater.check_and_install() is None
+        assert len([r for r in srv.requests if r.endswith(".zip")]) == 1
+
+        _serve_release(serve_dir, srv, "0.2.1")
+        assert updater.check_and_install() == "0.2.1"
