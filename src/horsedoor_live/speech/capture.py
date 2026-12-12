@@ -330,3 +330,31 @@ class MicCapture:
                 pass
             if was_open:
                 logger.info("Microphone stream closed and buffered audio dropped")
+
+
+def run_mic_probe(seconds: float = 1.5) -> int:
+    """Print every input device and whether it can capture audio (no audio is kept)."""
+    import time as _time
+
+    hostapis = sd.query_hostapis()
+    print("Default input:", sd.default.device[0] if isinstance(sd.default.device, (list, tuple)) else sd.default.device)
+    for idx, dev in enumerate(sd.query_devices()):
+        max_in = int(dev.get("max_input_channels", 0) or 0)
+        if max_in <= 0:
+            continue
+        api = str(hostapis[dev["hostapi"]]["name"])
+        rate = int(dev.get("default_samplerate", 48000))
+        for ch in dict.fromkeys([max_in, 1, 2]):
+            peaks: list[float] = []
+
+            def cb(indata, _f, _t, _s, peaks=peaks):
+                peaks.append(float(np.sqrt(np.mean(np.square(indata)))))
+
+            try:
+                with sd.InputStream(device=idx, channels=ch, samplerate=rate, dtype="float32", callback=cb):
+                    _time.sleep(seconds)
+                result = f"OK blocks={len(peaks)} rms={max(peaks) if peaks else 0:.4f}"
+            except Exception as exc:
+                result = f"FAIL {str(exc)[:120]}"
+            print(f"[{idx}] {api} | {dev['name']} | max_in={max_in} rate={rate} ch={ch} -> {result}", flush=True)
+    return 0

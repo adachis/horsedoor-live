@@ -18,6 +18,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         metavar="WAV",
         help="Load the configured speech model, transcribe a WAV via fake mic, and exit.",
     )
+    parser.add_argument("--mic-probe", action="store_true", help="Try every microphone and print whether it captures.")
     return parser.parse_args(argv)
 
 
@@ -27,6 +28,11 @@ def main(argv: list[str] | None = None) -> int:
         from .app import run_self_test
 
         return run_self_test()
+
+    if args.mic_probe:
+        from .speech.capture import run_mic_probe
+
+        return run_mic_probe()
 
     if args.speech_self_test:
         from .app import run_speech_self_test
