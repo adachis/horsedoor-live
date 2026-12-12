@@ -686,7 +686,7 @@ class WhisperEngine(SpeechEngine):
                 if not self._stop_event.is_set():
                     last_interim_at = self._maybe_emit_interim(last_interim_at)
         except Exception as exc:
-            logger.warning("Speech worker error (%s); keeping app running", type(exc).__name__)
+            logger.warning("Speech worker error (%s: %s); keeping app running", type(exc).__name__, str(exc)[:400], exc_info=True)
         finally:
             if self._stop_event.is_set():
                 self._unload_model()

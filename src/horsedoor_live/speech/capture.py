@@ -249,7 +249,7 @@ class MicCapture:
             if stream is None:
                 assert last_exc is not None
                 raise last_exc
-            logger.info("Microphone stream opened (rate=%d, channels=%d)", source_rate, channels)
+            logger.info("Microphone stream opened (rate=%d, channels=%d, device=%s)", source_rate, channels, device_index)
 
     def close(self) -> None:
         """Immediately stop and close the microphone stream and drop any buffered audio."""
