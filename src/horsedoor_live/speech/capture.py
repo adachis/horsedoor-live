@@ -357,4 +357,22 @@ def run_mic_probe(seconds: float = 1.5) -> int:
             except Exception as exc:
                 result = f"FAIL {str(exc)[:120]}"
             print(f"[{idx}] {api} | {dev['name']} | max_in={max_in} rate={rate} ch={ch} -> {result}", flush=True)
+    print("--- variants on the default and named devices ---", flush=True)
+    named = [i for i, d in enumerate(sd.query_devices()) if "Wave:3" in str(d.get("name", "")) and "WASAPI" in str(hostapis[d["hostapi"]]["name"])]
+    for idx in named:
+        rate = int(sd.query_devices(idx).get("default_samplerate", 48000))
+        variants = [
+            ("plain", {}),
+            ("blocksize", {"blocksize": int(rate * 0.03)}),
+            ("auto_convert", {"extra_settings": sd.WasapiSettings(auto_convert=True)}),
+            ("plain-after-auto", {}),
+        ]
+        for label, extra in variants:
+            try:
+                with sd.InputStream(device=idx, channels=1, samplerate=rate, dtype="float32", callback=lambda *a: None, **extra):
+                    _time.sleep(0.5)
+                res = "OK"
+            except Exception as exc:
+                res = f"FAIL {str(exc)[:100]}"
+            print(f"[{idx}] {label} -> {res}", flush=True)
     return 0

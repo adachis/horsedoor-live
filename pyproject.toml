@@ -1,6 +1,6 @@
 [project]
 name = "horsedoor-live"
-version = "0.3.6"
+version = "0.3.7"
 description = "Windows tray app for live Twitch captions and OBS stream snapshots"
 readme = "README.md"
 license = { text = "MIT" }
