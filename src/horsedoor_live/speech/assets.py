@@ -246,8 +246,30 @@ def detect_nvidia_gpu() -> bool:
     return False
 
 
+# Load order matters: each DLL's own dependencies must already be in memory.
+_CUDA_PRELOAD_ORDER = (
+    "cublasLt64_12.dll",
+    "cublas64_12.dll",
+    "cudnn_graph64_9.dll",
+    "cudnn_engines_precompiled64_9.dll",
+    "cudnn_engines_runtime_compiled64_9.dll",
+    "cudnn_heuristic64_9.dll",
+    "cudnn_ops64_9.dll",
+    "cudnn_cnn64_9.dll",
+    "cudnn_adv64_9.dll",
+    "cudnn64_9.dll",
+)
+_PRELOADED_DLLS: list[object] = []
+
+
 def register_dll_directory(dll_dir: Path) -> None:
-    """Register a runtime DLL directory with Windows before loading CUDA models."""
+    """Make the downloaded CUDA DLLs loadable before any CUDA model runs.
+
+    CTranslate2 loads cuBLAS lazily with a plain LoadLibrary call, which does
+    not search directories added with os.add_dll_directory.  So the folder also
+    goes on PATH, and the DLLs are loaded up front by full path: once a DLL is
+    in memory, a later LoadLibrary of the same name finds it.
+    """
     if not dll_dir.is_dir():
         return
     if hasattr(os, "add_dll_directory"):
@@ -256,6 +278,21 @@ def register_dll_directory(dll_dir: Path) -> None:
             _DLL_DIR_HANDLES.append(handle)
         except OSError as exc:
             logger.warning("Failed to add DLL directory (%s)", type(exc).__name__)
+    path_entries = os.environ.get("PATH", "").split(os.pathsep)
+    if str(dll_dir) not in path_entries:
+        os.environ["PATH"] = os.pathsep.join([str(dll_dir), *path_entries])
+    if os.name != "nt":
+        return
+    import ctypes
+
+    for name in _CUDA_PRELOAD_ORDER:
+        dll_path = dll_dir / name
+        if not dll_path.is_file():
+            continue
+        try:
+            _PRELOADED_DLLS.append(ctypes.WinDLL(str(dll_path)))
+        except OSError as exc:
+            logger.warning("Failed to preload %s (%s)", name, exc)
 
 
 def _prune_old_managed_dirs(parent: Path, prefix: str, keep_name: str) -> None:
