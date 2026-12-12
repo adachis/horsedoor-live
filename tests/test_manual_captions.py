@@ -1,0 +1,43 @@
+"""Manual captions: microphone on by hand while not streaming, never screenshots."""
+
+from horsedoor_live.privacy_gate import LiveGate, TrayState
+
+
+def _gate():
+    events = []
+    gate = LiveGate(on_enter_live=lambda: events.append("enter"), on_exit_live=lambda: events.append("exit"))
+    return gate, events
+
+
+def test_manual_opens_mic_but_not_screenshots():
+    gate, events = _gate()
+    gate.update_relay(connected=True, twitch_live=False)
+    snap = gate.set_manual(True)
+    assert gate.is_live and not gate.stream_live
+    assert snap.manual and snap.tray_state == TrayState.LIVE
+    assert snap.status_text == "Captions on (turned on by hand)"
+    assert events == ["enter"]
+    gate.set_manual(False)
+    assert not gate.is_live and events == ["enter", "exit"]
+
+
+def test_manual_needs_the_relay():
+    gate, events = _gate()
+    gate.set_manual(True)
+    assert not gate.is_live and events == []
+    gate.update_relay(connected=True)
+    assert gate.is_live and events == ["enter"]
+    gate.update_relay(connected=False)
+    assert not gate.is_live and events == ["enter", "exit"]
+
+
+def test_stream_start_and_end_with_manual_on_keeps_mic_open():
+    gate, events = _gate()
+    gate.update_relay(connected=True)
+    gate.set_manual(True)
+    gate.update_obs(connected=True, streaming=True)
+    gate.update_relay(twitch_live=True)
+    assert gate.stream_live and gate.snapshot().status_text == "Live: captions on"
+    gate.update_obs(streaming=False)
+    assert gate.is_live and not gate.stream_live
+    assert events == ["enter"]

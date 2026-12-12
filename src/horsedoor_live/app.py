@@ -344,6 +344,7 @@ class HorseDoorApp:
             on_open_settings=self.open_settings,
             on_check_updates=self.trigger_update_check,
             on_quit=self.shutdown,
+            on_toggle_manual=lambda: self._gate.set_manual(not self._gate.manual),
             logs_dir=self._logs_dir,
         )
         self._refresh_initial_speech_status()

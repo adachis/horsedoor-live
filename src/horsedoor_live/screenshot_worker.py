@@ -66,7 +66,7 @@ class ScreenshotWorker:
 
     async def handle_snap(self, req: str | None) -> bool:
         """Answer a relay snap request immediately if live, or return not_live."""
-        if not self._gate.is_live:
+        if not self._gate.stream_live:
             logger.info("Refused snap request while not live")
             await self._send_not_live(req)
             return False
@@ -77,7 +77,7 @@ class ScreenshotWorker:
             logger.warning("Snap screenshot failed (%s)", type(exc).__name__)
             return False
 
-        if not self._gate.is_live:
+        if not self._gate.stream_live:
             await self._send_not_live(req)
             return False
 
@@ -90,7 +90,7 @@ class ScreenshotWorker:
 
     async def run_once(self) -> bool:
         """Capture one scheduled screenshot if live, skipping identical frames."""
-        if not self._gate.is_live:
+        if not self._gate.stream_live:
             return False
 
         try:
@@ -99,7 +99,7 @@ class ScreenshotWorker:
             logger.warning("Scheduled screenshot failed (%s)", type(exc).__name__)
             return False
 
-        if not self._gate.is_live:
+        if not self._gate.stream_live:
             return False
 
         if self._last_frame_bytes == raw_bytes:
@@ -118,7 +118,7 @@ class ScreenshotWorker:
         self._loop = asyncio.get_running_loop()
         while not self._stop_event.is_set():
             self._wake_event.clear()
-            if not self._gate.is_live:
+            if not self._gate.stream_live:
                 self._last_frame_bytes = None
                 try:
                     await asyncio.wait_for(self._wake_event.wait(), timeout=1.0)

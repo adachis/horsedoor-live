@@ -64,6 +64,8 @@ When the Settings window opens on first run (or anytime from the tray menu -> **
 - **Red:** Live.  Microphone open (unless Captions is Off) and OBS program screenshot sent every 6 seconds when the frame changes.
 - **Yellow:** Attention needed (for example, OBS is unreachable, the OBS password is wrong, or the relay token was rejected).
 
+**Captions on now (not streaming)** in the tray menu turns captions on by hand while you are not streaming, for testing the overlay or captioning off-stream.  It opens the microphone only, never takes screenshots, shows a red icon with "Captions on (turned on by hand)", and stays on until you uncheck it or quit the app.
+
 Right-click the tray icon to copy the captions overlay URL for OBS, open Settings, check for updates, open the log folder, or quit.
 
 ## Development

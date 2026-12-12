@@ -3,6 +3,10 @@
 "Live" requires BOTH OBS reporting active streaming AND the relay confirming
 that Twitch is live.  Anything else closes the microphone immediately and
 refuses screenshot requests.
+
+The one exception is manual captions: the streamer can turn captions on from
+the tray while not streaming.  That opens the microphone only (never
+screenshots), lasts until it is turned off or the app quits, and is never saved.
 """
 
 from __future__ import annotations
@@ -34,6 +38,8 @@ class GateSnapshot:
     relay_connected: bool
     twitch_live: bool
     is_live: bool
+    stream_live: bool
+    manual: bool
     tray_state: TrayState
     status_text: str
     error_reason: str | None
@@ -55,6 +61,7 @@ class LiveGate:
         self._relay_connected = False
         self._relay_error: str | None = None
         self._twitch_live = False
+        self._manual = False
         self._was_live = False
         self._last_live_exit_monotonic: float | None = None
         self._on_enter_live = on_enter_live
@@ -80,6 +87,24 @@ class LiveGate:
     def is_live(self) -> bool:
         with self._lock:
             return self._compute_is_live_locked()
+
+    @property
+    def stream_live(self) -> bool:
+        """True only while OBS streams and Twitch is live.  Screenshots require this."""
+        with self._lock:
+            return self._compute_stream_live_locked()
+
+    @property
+    def manual(self) -> bool:
+        with self._lock:
+            return self._manual
+
+    def set_manual(self, on: bool) -> GateSnapshot:
+        """Turn manual captions on or off (microphone only, never screenshots)."""
+        with self._lock:
+            self._manual = bool(on)
+            logger.info("Manual captions %s", "on" if self._manual else "off")
+            return self._apply_transition_locked()
 
     @property
     def obs_streaming(self) -> bool:
@@ -140,6 +165,9 @@ class LiveGate:
             return self._apply_transition_locked()
 
     def _compute_is_live_locked(self) -> bool:
+        return self._compute_stream_live_locked() or (self._manual and self._relay_connected)
+
+    def _compute_stream_live_locked(self) -> bool:
         return (
             self._obs_connected
             and self._obs_streaming
@@ -149,10 +177,14 @@ class LiveGate:
 
     def _build_snapshot_locked(self) -> GateSnapshot:
         is_live = self._compute_is_live_locked()
+        stream_live = self._compute_stream_live_locked()
         error_reason = self._relay_error or self._obs_error
-        if is_live:
+        if stream_live:
             tray_state = TrayState.LIVE
             status_text = "Live: captions on"
+        elif is_live:
+            tray_state = TrayState.LIVE
+            status_text = "Captions on (turned on by hand)"
         elif error_reason is not None:
             tray_state = TrayState.ERROR
             status_text = f"Not live ({error_reason})"
@@ -166,6 +198,8 @@ class LiveGate:
             relay_connected=self._relay_connected,
             twitch_live=self._relay_connected and self._twitch_live,
             is_live=is_live,
+            stream_live=stream_live,
+            manual=self._manual,
             tray_state=tray_state,
             status_text=status_text,
             error_reason=error_reason,
@@ -183,7 +217,7 @@ class LiveGate:
         change_cb = self._on_state_change
 
         if entered_live:
-            logger.info("Live gate opened (OBS streaming and Twitch live)")
+            logger.info("Live gate opened (%s)", "OBS streaming and Twitch live" if snap.stream_live else "manual captions")
         elif exited_live:
             self._last_live_exit_monotonic = time.monotonic()
             logger.info(

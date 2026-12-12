@@ -56,11 +56,14 @@ class TrayController:
         on_open_settings: Callable[[], None],
         on_check_updates: Callable[[], None],
         on_quit: Callable[[], None],
+        on_toggle_manual: Callable[[], None] | None = None,
         logs_dir: Path | None = None,
     ) -> None:
         self._on_open_settings = on_open_settings
         self._on_check_updates = on_check_updates
         self._on_quit = on_quit
+        self._on_toggle_manual = on_toggle_manual
+        self._manual = False
         self._logs_dir = logs_dir
 
         self._lock = threading.RLock()
@@ -86,6 +89,12 @@ class TrayController:
             pystray.MenuItem(lambda _item: self._get_status_label(), None, enabled=False),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem(
+                "Captions on now (not streaming)",
+                self._handle_toggle_manual,
+                checked=lambda _item: self._get_manual(),
+                visible=self._on_toggle_manual is not None,
+            ),
+            pystray.MenuItem(
                 "Copy captions URL",
                 self._handle_copy_captions_url,
                 enabled=lambda _item: self._get_captions_url() is not None,
@@ -104,6 +113,14 @@ class TrayController:
     def _get_status_label(self) -> str:
         with self._lock:
             return self._status_text
+
+    def _get_manual(self) -> bool:
+        with self._lock:
+            return self._manual
+
+    def _handle_toggle_manual(self, _icon: pystray.Icon, _item: pystray.MenuItem) -> None:
+        if self._on_toggle_manual is not None:
+            self._dispatch(self._on_toggle_manual)
 
     def _get_is_live(self) -> bool:
         with self._lock:
@@ -142,6 +159,7 @@ class TrayController:
             self._status_text = snapshot.status_text
             self._tray_state = snapshot.tray_state
             self._is_live = snapshot.is_live
+            self._manual = snapshot.manual
             icon = self._icon
             new_img = self._icons[self._tray_state]
             new_title = self._current_title()
