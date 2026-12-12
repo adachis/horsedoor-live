@@ -532,12 +532,38 @@ class HorseDoorApp:
         """Run an out-of-band update check if not live."""
         if self._gate.is_live:
             return
+        installed: str | None = None
         try:
-            self._updater.check_and_install()
+            installed = self._updater.check_and_install()
         except Exception as exc:
             logger.warning("Update check failed (%s)", type(exc).__name__)
         finally:
             self._tray.set_tooltip_progress(None)
+        if installed and not self._gate.is_live:
+            self._restart_into_update(installed)
+
+    def _restart_into_update(self, version: str) -> None:
+        """Start the launcher after this process exits, then quit, so the new version runs."""
+        import os
+        import subprocess
+
+        from .constants import get_launcher_path
+
+        launcher = get_launcher_path()
+        if os.name != "nt" or not launcher.exists():
+            return
+        logger.info("Restarting into %s", version)
+        try:
+            subprocess.Popen(
+                ["cmd", "/c", f'timeout /t 4 /nobreak >nul & start "" "{launcher}"'],
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                close_fds=True,
+            )
+        except OSError as exc:
+            logger.warning("Could not schedule restart (%s)", exc)
+            return
+        self.shutdown()
+        self._tray.stop()
 
     async def _update_loop(self) -> None:
         while not self._stop_requested.is_set():

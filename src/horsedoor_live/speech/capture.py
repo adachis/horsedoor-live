@@ -47,6 +47,20 @@ def _find_wasapi_hostapi_index() -> int | None:
     return None
 
 
+def _refresh_portaudio() -> None:
+    """Re-read Windows' audio devices.
+
+    PortAudio caches the device list when it starts.  If a device is
+    re-registered later (Elgato's audio service does this), the cached entry
+    goes stale and starting a stream fails with "element not found".
+    """
+    try:
+        sd._terminate()
+        sd._initialize()
+    except Exception as exc:
+        logger.warning("Could not refresh audio devices (%s)", exc)
+
+
 _HOSTAPI_PREFERENCE = ("WASAPI", "MME", "DIRECTSOUND")
 
 
@@ -221,6 +235,8 @@ class MicCapture:
     def open(self, device_id: str | None, on_chunk: Callable[[np.ndarray], None]) -> None:
         """Open the WASAPI capture stream and begin forwarding 16 kHz mono chunks."""
         self.close()
+        if self._stream_factory is None:
+            _refresh_portaudio()
         with self._lock:
             resolved = self._resolve_device(device_id)
             source_rate = resolved.sample_rate if resolved is not None else self._target_sample_rate
