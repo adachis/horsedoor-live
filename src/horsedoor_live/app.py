@@ -464,7 +464,7 @@ class HorseDoorApp:
             try:
                 self._engine.start(mic_device)
             except Exception as exc:
-                logger.warning("Failed to start microphone capture (%s)", type(exc).__name__)
+                logger.warning("Failed to start microphone capture (%s: %s)", type(exc).__name__, str(exc)[:200])
         self._screenshots.wake()
 
     def _on_exit_live(self) -> None:

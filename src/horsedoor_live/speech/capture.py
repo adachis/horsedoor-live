@@ -153,6 +153,26 @@ class MicCapture:
                 return dev
         return devices[0]
 
+    @staticmethod
+    def _open_attempts(device_channels: int) -> list[tuple[int, dict[str, Any]]]:
+        """Stream formats to try, most compatible first.
+
+        Windows shared-mode capture refuses a channel count the device does not
+        use natively (a stereo mic asked for mono), so try the device's own
+        count first, with WASAPI auto-conversion when available.
+        """
+        wasapi: dict[str, Any] = {}
+        try:
+            wasapi = {"extra_settings": sd.WasapiSettings(auto_convert=True)}
+        except Exception:
+            wasapi = {}
+        attempts: list[tuple[int, dict[str, Any]]] = []
+        for ch in dict.fromkeys([device_channels, 1, 2]):
+            if wasapi:
+                attempts.append((ch, wasapi))
+            attempts.append((ch, {}))
+        return attempts
+
     def open(self, device_id: str | None, on_chunk: Callable[[np.ndarray], None]) -> None:
         """Open the WASAPI capture stream and begin forwarding 16 kHz mono chunks."""
         self.close()
@@ -189,38 +209,47 @@ class MicCapture:
                     if drained is not None:
                         cb(drained)
 
-            if self._stream_factory is not None:
-                stream = self._stream_factory(
-                    samplerate=source_rate,
-                    blocksize=blocksize,
-                    device=device_index,
-                    channels=channels,
-                    dtype="float32",
-                    callback=_audio_callback,
-                )
-            else:
-                stream = sd.InputStream(
-                    samplerate=source_rate,
-                    blocksize=blocksize,
-                    device=device_index,
-                    channels=channels,
-                    dtype="float32",
-                    callback=_audio_callback,
-                )
-
-            self._stream = stream
-            self._is_open = True
-            try:
-                stream.start()
-            except Exception:
-                self._is_open = False
-                self._stream = None
+            factory = self._stream_factory if self._stream_factory is not None else sd.InputStream
+            device_channels = max(1, resolved.channels if resolved is not None else 1)
+            attempts = self._open_attempts(device_channels)
+            last_exc: Exception | None = None
+            stream = None
+            for attempt_channels, extra in attempts:
                 try:
-                    stream.close()
-                except Exception:
-                    pass
-                raise
-            logger.info("Microphone stream opened (rate=%d)", source_rate)
+                    stream = factory(
+                        samplerate=source_rate,
+                        blocksize=blocksize,
+                        device=device_index,
+                        channels=attempt_channels,
+                        dtype="float32",
+                        callback=_audio_callback,
+                        **extra,
+                    )
+                    self._stream = stream
+                    self._is_open = True
+                    stream.start()
+                    channels = attempt_channels
+                    break
+                except Exception as exc:
+                    last_exc = exc
+                    self._is_open = False
+                    self._stream = None
+                    if stream is not None:
+                        try:
+                            stream.close()
+                        except Exception:
+                            pass
+                    stream = None
+                    logger.info(
+                        "Microphone open attempt failed (channels=%d, auto_convert=%s): %s",
+                        attempt_channels,
+                        "extra_settings" in extra,
+                        str(exc)[:200],
+                    )
+            if stream is None:
+                assert last_exc is not None
+                raise last_exc
+            logger.info("Microphone stream opened (rate=%d, channels=%d)", source_rate, channels)
 
     def close(self) -> None:
         """Immediately stop and close the microphone stream and drop any buffered audio."""

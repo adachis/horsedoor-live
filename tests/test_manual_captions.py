@@ -41,3 +41,30 @@ def test_stream_start_and_end_with_manual_on_keeps_mic_open():
     gate.update_obs(streaming=False)
     assert gate.is_live and not gate.stream_live
     assert events == ["enter"]
+
+
+def test_mic_open_falls_back_when_windows_refuses_the_format():
+    from horsedoor_live.speech.capture import AudioDeviceInfo, MicCapture
+
+    tried = []
+
+    class Stream:
+        def __init__(self, **kw):
+            self.kw = kw
+            tried.append((kw["channels"], "extra_settings" in kw))
+
+        def start(self):
+            if self.kw["channels"] == 1 or "extra_settings" in self.kw:
+                raise RuntimeError("Invalid number of channels [PaErrorCode -9998]")
+
+        def stop(self):
+            pass
+
+        def close(self):
+            pass
+
+    dev = AudioDeviceInfo(index=3, name="Wave 3", sample_rate=48000, channels=2, is_default=True)
+    mic = MicCapture(stream_factory=Stream, device_lister=lambda: [dev])
+    mic.open(None, lambda _c: None)
+    assert tried[-1] == (2, False)
+    mic.close()
