@@ -98,6 +98,40 @@ def list_wasapi_input_devices() -> list[AudioDeviceInfo]:
     return results
 
 
+def list_same_name_inputs(name: str) -> list[AudioDeviceInfo]:
+    """Every usable copy of a named input across WASAPI, DirectSound, and MME, best first.
+
+    MME truncates names to 31 characters, so a prefix match counts.
+    """
+    try:
+        devices = sd.query_devices()
+        hostapis = sd.query_hostapis()
+    except Exception:
+        return []
+    found: list[tuple[int, AudioDeviceInfo]] = []
+    for idx, dev in enumerate(devices):
+        if int(dev.get("max_input_channels", 0) or 0) <= 0:
+            continue
+        api = hostapis[dev.get("hostapi", 0)] if 0 <= dev.get("hostapi", -1) < len(hostapis) else {}
+        rank = _hostapi_rank(str(api.get("name", "")))
+        dev_name = str(dev.get("name", ""))
+        if rank is None or not (dev_name == name or (len(dev_name) >= 20 and name.startswith(dev_name))):
+            continue
+        found.append(
+            (
+                rank,
+                AudioDeviceInfo(
+                    name=f"{dev_name} [{api.get('name', '?')}]",
+                    index=idx,
+                    sample_rate=int(round(float(dev.get("default_samplerate", TARGET_SAMPLE_RATE) or TARGET_SAMPLE_RATE))),
+                    channels=min(int(dev.get("max_input_channels", 1)), 2),
+                    is_default=False,
+                ),
+            )
+        )
+    return [d for _r, d in sorted(found, key=lambda t: t[0])]
+
+
 def resample_to_16k_mono(samples: np.ndarray, source_rate: int) -> np.ndarray:
     """Convert raw PCM frames to 16 kHz mono float32 in [-1.0, 1.0]."""
     arr = np.asarray(samples, dtype=np.float32)
@@ -221,11 +255,23 @@ class MicCapture:
                         cb(drained)
 
             factory = self._stream_factory if self._stream_factory is not None else sd.InputStream
-            device_channels = max(1, resolved.channels if resolved is not None else 1)
-            attempts = self._open_attempts(device_channels)
+            candidates: list[AudioDeviceInfo | None] = [resolved]
+            if resolved is not None and self._stream_factory is None:
+                candidates += [d for d in list_same_name_inputs(resolved.name) if d.index != resolved.index]
+            attempts = [
+                (cand, ch, extra)
+                for cand in candidates
+                for ch, extra in self._open_attempts(max(1, cand.channels if cand is not None else 1))
+            ]
             last_exc: Exception | None = None
             stream = None
-            for attempt_channels, extra in attempts:
+            for cand, attempt_channels, extra in attempts:
+                if cand is not None:
+                    device_index = cand.index
+                    source_rate = cand.sample_rate
+                    blocksize = max(160, int(round(source_rate * self._block_duration_ms / 1000.0)))
+                    self._source_rate = source_rate
+                    self._device_index = device_index
                 try:
                     stream = factory(
                         samplerate=source_rate,
@@ -252,7 +298,8 @@ class MicCapture:
                             pass
                     stream = None
                     logger.info(
-                        "Microphone open attempt failed (channels=%d, auto_convert=%s): %s",
+                        "Microphone open attempt failed (%s, channels=%d, auto_convert=%s): %s",
+                        cand.name if cand is not None else "default",
                         attempt_channels,
                         "extra_settings" in extra,
                         str(exc)[:200],
