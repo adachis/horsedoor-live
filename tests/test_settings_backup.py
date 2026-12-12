@@ -379,6 +379,9 @@ def test_running_process_detection_distinguishes_prism_obs64_from_obs_studio():
     prism_proc = [ProcessInfo("PRISMLiveStudio.exe", r"C:\Users\alice\AppData\Local\PRISMLiveStudio\bin\64bit\PRISMLiveStudio.exe")]
     assert is_streaming_app_running("prism", processes=prism_proc) is True
 
+
+@pytest.mark.skipif(os.name != "nt", reason="lists processes with Win32 APIs")
+def test_list_running_processes_reads_executable_paths_on_windows():
     real_procs = list_running_processes()
     assert isinstance(real_procs, list)
     assert any(p.executable_path for p in real_procs)
@@ -683,3 +686,25 @@ async def test_app_backup_loop_runs_on_background_and_stops(tmp_path: Path):
     assert len(mgr.list_versions("prism")) == 1
     app.shutdown()
     await asyncio.wait_for(task, timeout=2.0)
+
+
+def test_restore_refused_when_process_check_fails(tmp_path: Path):
+    prism_dir = tmp_path / "PRISMLiveStudio"
+    _write_file(prism_dir / "global.ini", "prism=1")
+
+    def failing_lister() -> list[ProcessInfo]:
+        raise OSError(5, "Could not list running processes")
+
+    manager = SettingsBackupManager(
+        base_dir=tmp_path / "local",
+        source_dirs={"prism": prism_dir, "obs": tmp_path / "obs-studio"},
+        clock=_FakeClock(datetime(2026, 12, 12, 12, 0, 0, tzinfo=timezone.utc)),
+        process_lister=failing_lister,
+    )
+    version = manager.backup_app("prism").version
+    assert version is not None
+    _write_file(prism_dir / "global.ini", "prism=changed")
+
+    with pytest.raises(AppRunningError, match=r"Couldn't check whether PRISM Live Studio is running"):
+        manager.restore_backup("prism", version.zip_path)
+    assert (prism_dir / "global.ini").read_text(encoding="utf-8") == "prism=changed"

@@ -196,6 +196,15 @@ def list_running_processes() -> list[ProcessInfo]:
         return []
 
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    # Declare HANDLE-sized types: ctypes defaults to a 32-bit int, which truncates handles on 64-bit Windows.
+    kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.QueryFullProcessImageNameW.argtypes = [
+        wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD),
+    ]
     th32cs_snapprocess = 0x00000002
     process_query_limited_information = 0x00001000
     invalid_handle_value = ctypes.c_void_p(-1).value
@@ -214,9 +223,13 @@ def list_running_processes() -> list[ProcessInfo]:
             ("szExeFile", wintypes.WCHAR * 260),
         ]
 
+    kernel32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_ProcessEntry32W)]
+    kernel32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_ProcessEntry32W)]
+
     snapshot = kernel32.CreateToolhelp32Snapshot(th32cs_snapprocess, 0)
-    if snapshot == invalid_handle_value or snapshot == 0:
-        return []
+    if not snapshot or snapshot == invalid_handle_value:
+        # An empty list would read as "nothing is running" and let a restore go ahead.
+        raise OSError(ctypes.get_last_error(), "Could not list running processes")
 
     processes: list[ProcessInfo] = []
     try:
@@ -1014,7 +1027,15 @@ class SettingsBackupManager:
             raise ValueError(f"Unknown app key: {app_key!r}")
 
         with self._lock:
-            if is_streaming_app_running(app_key, process_lister=self._process_lister):
+            try:
+                running = is_streaming_app_running(app_key, process_lister=self._process_lister)
+            except OSError as exc:
+                logger.warning("Refused settings restore: app=%s reason=process_check_failed (%s)", app_key, exc)
+                raise AppRunningError(
+                    f"Couldn't check whether {APP_SPECS[app_key].display_name} is running, so nothing was restored.  "
+                    "Close it and try again."
+                ) from exc
+            if running:
                 msg = running_app_error_message(app_key)
                 logger.warning("Refused settings restore: app=%s reason=app_running", app_key)
                 raise AppRunningError(msg)
