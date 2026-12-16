@@ -160,8 +160,14 @@ class ObsClient:
             except asyncio.TimeoutError:
                 delay = min(self._backoff_max, delay * 2)
 
-    async def capture_program_jpeg(self) -> tuple[str, bytes]:
-        """Take a 768x432 JPEG screenshot of the current OBS program scene."""
+    async def capture_program_jpeg(
+        self,
+        *,
+        width: int = SCREENSHOT_WIDTH,
+        height: int = SCREENSHOT_HEIGHT,
+        quality: int = SCREENSHOT_QUALITY,
+    ) -> tuple[str, bytes]:
+        """Take a JPEG screenshot of the current OBS program scene."""
         ws = self._ws
         if ws is None or not ws.is_identified():
             raise RuntimeError("OBS not connected")
@@ -184,9 +190,9 @@ class ObsClient:
                     {
                         "sourceName": scene_name,
                         "imageFormat": "jpeg",
-                        "imageWidth": SCREENSHOT_WIDTH,
-                        "imageHeight": SCREENSHOT_HEIGHT,
-                        "imageCompressionQuality": SCREENSHOT_QUALITY,
+                        "imageWidth": width,
+                        "imageHeight": height,
+                        "imageCompressionQuality": quality,
                     },
                 )
             )

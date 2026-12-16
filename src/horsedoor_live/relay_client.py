@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 from typing import Any, Awaitable, Callable
@@ -32,7 +33,7 @@ class RelayClient:
         get_url: Callable[[], str] | None = None,
         get_token: Callable[[], str] | None = None,
         app_version: str = __version__,
-        on_snap: Callable[[str | None], Awaitable[None]] | None = None,
+        on_snap: Callable[..., Awaitable[Any]] | None = None,
         on_room: Callable[[str], None] | None = None,
         status_interval: float = STATUS_HEARTBEAT_SECONDS,
         ping_interval: float = RELAY_PING_INTERVAL_SECONDS,
@@ -61,7 +62,7 @@ class RelayClient:
     def room(self) -> str | None:
         return self._room
 
-    def set_snap_handler(self, handler: Callable[[str | None], Awaitable[None]]) -> None:
+    def set_snap_handler(self, handler: Callable[..., Awaitable[Any]]) -> None:
         self._on_snap = handler
 
     def set_room_handler(self, handler: Callable[[str], None]) -> None:
@@ -186,8 +187,18 @@ class RelayClient:
         elif msg_type == "snap":
             req = msg.get("req")
             req_id = req if isinstance(req, str) else None
+            size = msg.get("size")
+            size_val = size if isinstance(size, str) else None
             if self._on_snap is not None:
-                asyncio.create_task(self._on_snap(req_id))
+                params = inspect.signature(self._on_snap).parameters
+                accepts_size = len(params) >= 2 or any(
+                    p.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+                    for p in params.values()
+                )
+                if accepts_size:
+                    asyncio.create_task(self._on_snap(req_id, size_val))
+                else:
+                    asyncio.create_task(self._on_snap(req_id))
         elif msg_type == "pong":
             return
         elif msg_type == "error":

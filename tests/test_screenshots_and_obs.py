@@ -11,8 +11,10 @@ import pytest
 import simpleobsws
 import websockets
 
+from horsedoor_live import __version__
 from horsedoor_live.obs_client import ObsClient, strip_data_uri_prefix
 from horsedoor_live.privacy_gate import LiveGate
+from horsedoor_live.relay_client import RelayClient
 from horsedoor_live.screenshot_worker import ScreenshotWorker
 
 
@@ -219,10 +221,12 @@ async def test_obs_client_against_fake_obs_v5_server():
             await asyncio.sleep(0.02)
         assert gate.obs_streaming is True
 
-        # Take screenshot
+        # Take screenshot (default 768x432 q70) and full-size screenshot (1280x720 q85)
         b64_str, raw_bytes = await obs.capture_program_jpeg()
         assert raw_bytes == b"\xff\xd8\xff\xe0fakejpeg"
         assert not b64_str.startswith("data:")
+
+        await obs.capture_program_jpeg(width=1280, height=720, quality=85)
 
         shot_reqs = [data for rtype, data in observed_requests if rtype == "GetSourceScreenshot"]
         assert shot_reqs == [
@@ -232,10 +236,89 @@ async def test_obs_client_against_fake_obs_v5_server():
                 "imageWidth": 768,
                 "imageHeight": 432,
                 "imageCompressionQuality": 70,
-            }
+            },
+            {
+                "sourceName": "Main Gameplay",
+                "imageFormat": "jpeg",
+                "imageWidth": 1280,
+                "imageHeight": 720,
+                "imageCompressionQuality": 85,
+            },
         ]
     finally:
         obs.stop()
         await asyncio.wait_for(task, timeout=3.0)
         server.close()
         await server.wait_closed()
+
+
+@pytest.mark.asyncio
+async def test_snap_size_full_and_relay_client_dispatch():
+    assert __version__ == "0.4.0"
+
+    gate = LiveGate()
+    gate.update_obs(connected=True, streaming=True)
+    gate.update_relay(connected=True, twitch_live=True)
+
+    capture_calls = []
+    sent_frames = []
+
+    async def fake_capture(width=768, height=432, quality=70):
+        capture_calls.append((width, height, quality))
+        raw = f"frame-{width}x{height}q{quality}".encode("ascii")
+        return base64.b64encode(raw).decode("ascii"), raw
+
+    async def fake_send_frame(b64, taken_at, req):
+        sent_frames.append((b64, taken_at, req))
+        return True
+
+    async def fake_send_not_live(_req):
+        return True
+
+    worker = ScreenshotWorker(
+        gate=gate,
+        capture_jpeg=fake_capture,
+        send_frame=fake_send_frame,
+        send_not_live=fake_send_not_live,
+    )
+
+    # Periodic run stores small frame bytes for dedup
+    assert await worker.run_once() is True
+    # Full-size snap captures at 1280x720 q85 without overwriting periodic dedup
+    assert await worker.handle_snap("req-full", "full") is True
+    # Next periodic run with identical small frame still deduplicates
+    assert await worker.run_once() is False
+    # Snap without size or with non-full size keeps 768x432 q70
+    assert await worker.handle_snap("req-default") is True
+    assert await worker.handle_snap("req-other", "small") is True
+
+    assert capture_calls == [
+        (768, 432, 70),
+        (1280, 720, 85),
+        (768, 432, 70),
+        (768, 432, 70),
+        (768, 432, 70),
+    ]
+    assert [req for _, _, req in sent_frames] == [None, "req-full", "req-default", "req-other"]
+
+    # RelayClient passes size to 2-arg handlers and stays compatible with 1-arg handlers
+    two_arg_calls = []
+
+    async def two_arg_handler(req, size=None):
+        two_arg_calls.append((req, size))
+
+    client = RelayClient(gate=gate, on_snap=two_arg_handler)
+    await client._handle_message(json.dumps({"type": "snap", "req": "r1", "size": "full"}))
+    await client._handle_message(json.dumps({"type": "snap", "req": "r2"}))
+    await asyncio.sleep(0)
+    assert two_arg_calls == [("r1", "full"), ("r2", None)]
+
+    one_arg_calls = []
+
+    async def one_arg_handler(req):
+        one_arg_calls.append(req)
+
+    client.set_snap_handler(one_arg_handler)
+    await client._handle_message(json.dumps({"type": "snap", "req": "r3", "size": "full"}))
+    await asyncio.sleep(0)
+    assert one_arg_calls == ["r3"]

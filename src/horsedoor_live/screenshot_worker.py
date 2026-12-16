@@ -3,14 +3,27 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 from datetime import datetime, timezone
 from typing import Awaitable, Callable
 
-from .constants import SCREENSHOT_INTERVAL_SECONDS
+from .constants import (
+    FULL_SCREENSHOT_HEIGHT,
+    FULL_SCREENSHOT_QUALITY,
+    FULL_SCREENSHOT_WIDTH,
+    SCREENSHOT_INTERVAL_SECONDS,
+)
 from .privacy_gate import LiveGate
 
 logger = logging.getLogger("horsedoor_live.screenshots")
+
+
+def _accepts_size_kwargs(fn: Callable[..., Awaitable[tuple[str, bytes]]]) -> bool:
+    params = inspect.signature(fn).parameters
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return True
+    return {"width", "height", "quality"}.issubset(params.keys())
 
 
 class ScreenshotWorker:
@@ -19,13 +32,14 @@ class ScreenshotWorker:
     def __init__(
         self,
         gate: LiveGate,
-        capture_jpeg: Callable[[], Awaitable[tuple[str, bytes]]],
+        capture_jpeg: Callable[..., Awaitable[tuple[str, bytes]]],
         send_frame: Callable[[str, str, str | None], Awaitable[bool]],
         send_not_live: Callable[[str | None], Awaitable[bool]],
         interval_seconds: float = SCREENSHOT_INTERVAL_SECONDS,
     ) -> None:
         self._gate = gate
         self._capture_jpeg = capture_jpeg
+        self._capture_accepts_size = _accepts_size_kwargs(capture_jpeg)
         self._send_frame = send_frame
         self._send_not_live = send_not_live
         self._interval_seconds = interval_seconds
@@ -64,15 +78,23 @@ class ScreenshotWorker:
             self._stop_event.set()
             self._wake_event.set()
 
-    async def handle_snap(self, req: str | None) -> bool:
+    async def handle_snap(self, req: str | None, size: str | None = None) -> bool:
         """Answer a relay snap request immediately if live, or return not_live."""
         if not self._gate.stream_live:
             logger.info("Refused snap request while not live")
             await self._send_not_live(req)
             return False
 
+        is_full = size == "full"
         try:
-            jpeg_b64, raw_bytes = await self._capture_jpeg()
+            if is_full and self._capture_accepts_size:
+                jpeg_b64, raw_bytes = await self._capture_jpeg(
+                    width=FULL_SCREENSHOT_WIDTH,
+                    height=FULL_SCREENSHOT_HEIGHT,
+                    quality=FULL_SCREENSHOT_QUALITY,
+                )
+            else:
+                jpeg_b64, raw_bytes = await self._capture_jpeg()
         except Exception as exc:
             logger.warning("Snap screenshot failed (%s)", type(exc).__name__)
             return False
@@ -81,7 +103,8 @@ class ScreenshotWorker:
             await self._send_not_live(req)
             return False
 
-        self._last_frame_bytes = raw_bytes
+        if not is_full:
+            self._last_frame_bytes = raw_bytes
         taken_at = datetime.now(timezone.utc).isoformat()
         ok = await self._send_frame(jpeg_b64, taken_at, req)
         if ok:
