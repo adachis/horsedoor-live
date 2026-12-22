@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Callable, Sequence
 
 from .constants import get_app_data_dir
+from .priority import normal_priority_creationflags, raise_to_normal_priority
 from .updater import select_launch_version, stage_current_version
 
 AFTER_PID_ARG = "--after-pid"
@@ -86,7 +87,8 @@ def spawn_detached(cmd: Sequence[str], popen: Callable[..., object] = subprocess
     """Start `cmd` so it outlives this process, with no console and no shell in between."""
     if os.name != "nt":
         return popen(list(cmd), close_fds=True, start_new_session=True)
-    flags = _DETACHED_PROCESS | _CREATE_NEW_PROCESS_GROUP
+    # Name the priority class, or a launcher started below normal hands that down to the app.
+    flags = _DETACHED_PROCESS | _CREATE_NEW_PROCESS_GROUP | normal_priority_creationflags()
     try:
         return popen(list(cmd), creationflags=flags | _CREATE_BREAKAWAY_FROM_JOB, close_fds=True)
     except OSError:
@@ -102,6 +104,7 @@ def main(
     popen: Callable[..., object] = subprocess.Popen,
 ) -> int:
     """Wait for an exiting copy if asked, pick the newest working version, and start it."""
+    raise_to_normal_priority()
     raw_args = list(sys.argv[1:] if argv is None else argv)
     after_pid, args = pop_after_pid(raw_args)
     if after_pid is not None:
@@ -112,7 +115,7 @@ def main(
     if exe_path is None or not exe_path.exists():
         return 1
     exe_path = stage_current_version(exe_path, base_dir=app_data)
-    proc = popen([str(exe_path), *args], cwd=str(exe_path.parent))
+    proc = popen([str(exe_path), *args], cwd=str(exe_path.parent), creationflags=normal_priority_creationflags())
     if "--wait" in args:
         return proc.wait()  # type: ignore[attr-defined]
     return 0

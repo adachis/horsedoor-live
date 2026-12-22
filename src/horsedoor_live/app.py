@@ -28,6 +28,7 @@ from .constants import (
 )
 from .logging_setup import configure_logging
 from .obs_client import ObsClient
+from .priority import raise_to_normal_priority
 from .privacy_gate import LiveGate
 from .relay_client import RelayClient
 from .screenshot_worker import ScreenshotWorker
@@ -716,6 +717,9 @@ class HorseDoorApp:
     def run(self) -> int:
         """Handle first-run install/pairing, start background loops, and enter tray loop."""
         logger.info("Starting HorseDoor Live %s", __version__)
+        raised_from = raise_to_normal_priority()
+        if raised_from is not None:
+            logger.info("Raised process priority from %s to normal", raised_from)
 
         if getattr(sys, "frozen", False):
             exe_dir = Path(sys.executable).resolve().parent

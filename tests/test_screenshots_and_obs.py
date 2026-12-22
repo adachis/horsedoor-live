@@ -254,7 +254,8 @@ async def test_obs_client_against_fake_obs_v5_server():
 
 @pytest.mark.asyncio
 async def test_snap_size_full_and_relay_client_dispatch():
-    assert __version__ == "0.4.0"
+    # Full-size snaps arrived in 0.4.0; any later version must keep them.
+    assert tuple(int(x) for x in __version__.split(".")[:3]) >= (0, 4, 0)
 
     gate = LiveGate()
     gate.update_obs(connected=True, streaming=True)
