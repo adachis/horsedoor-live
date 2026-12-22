@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import sys
 import threading
 import time
@@ -43,9 +44,14 @@ from .speech.whisper_engine import WhisperEngine
 from .ui.backups_window import open_backups_window
 from .ui.settings_window import open_settings_window
 from .ui.tray import TrayController
+from .launcher import AFTER_PID_ARG, spawn_detached
 from .updater import Updater, install_self_from_bundle
 
 logger = logging.getLogger("horsedoor_live.app")
+
+
+def _is_windows() -> bool:
+    return os.name == "nt"
 
 
 class _SelfTestStream:
@@ -571,24 +577,20 @@ class HorseDoorApp:
             self._restart_into_update(installed)
 
     def _restart_into_update(self, version: str) -> None:
-        """Start the launcher after this process exits, then quit, so the new version runs."""
-        import os
-        import subprocess
+        """Start the launcher, which waits for this process to exit, then quit, so the new version runs.
 
-        from .constants import get_launcher_path
-
-        launcher = get_launcher_path()
-        if os.name != "nt" or not launcher.exists():
+        The launcher is started directly, never through cmd.exe: Python quotes arguments for the
+        C runtime (\\"), which cmd.exe doesn't understand, so the old `cmd /c ... start "" "..."`
+        never started anything and the app stayed closed after every update.
+        """
+        launcher = get_launcher_path(self._base_dir)
+        if not _is_windows() or not launcher.exists():
             return
         logger.info("Restarting into %s", version)
         try:
-            subprocess.Popen(
-                ["cmd", "/c", f'timeout /t 4 /nobreak >nul & start "" "{launcher}"'],
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                close_fds=True,
-            )
+            spawn_detached([str(launcher), AFTER_PID_ARG, str(os.getpid())])
         except OSError as exc:
-            logger.warning("Could not schedule restart (%s)", exc)
+            logger.warning("Could not start the launcher to restart (%s)", exc)
             return
         self.shutdown()
         self._tray.stop()

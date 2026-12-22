@@ -35,6 +35,16 @@ _SEMVER_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$")
 _ASSET_ZIP_RE = re.compile(r"^HorseDoorLive-v?(\d+\.\d+\.\d+)-win64\.zip$")
 VERIFIED_MARKER = ".verified"
 FAILED_MARKER = ".failed"
+# The app runs from app\current\ so its exe keeps one path across updates.  Windows remembers
+# whether a tray icon sits on the taskbar or in the overflow per exe path, so a new
+# app\<version>\ folder on every update put the icon back into the overflow.
+CURRENT_DIR_NAME = "current"
+CURRENT_VERSION_FILE = ".version"
+_CURRENT_STAGING_PREFIX = ".current-"
+
+
+def _is_current_dir_name(name: str) -> bool:
+    return name == CURRENT_DIR_NAME or name.startswith(_CURRENT_STAGING_PREFIX)
 
 
 def parse_version(version_str: str) -> tuple[int, int, int]:
@@ -114,6 +124,8 @@ def prune_old_versions(base_dir: Path | None = None, keep_count: int = 2) -> lis
     for entry in list(app_dir.iterdir()):
         if not entry.is_dir():
             continue
+        if _is_current_dir_name(entry.name):
+            continue
         if entry.name not in to_keep:
             shutil.rmtree(entry, ignore_errors=True)
             deleted.append(entry.name)
@@ -161,6 +173,52 @@ def select_launch_version(
         prune_old_versions(base_dir, keep_count=2)
         return exe_path
     return None
+
+
+def stage_current_version(exe_path: Path, base_dir: Path | None = None) -> Path:
+    """Copy the chosen app\\<version>\\ into app\\current\\ and return the exe there.
+
+    Returns `exe_path` unchanged when the copy can't be made (for example, because another
+    copy of the app is still running from app\\current\\), so the app always starts.
+    """
+    version_dir = exe_path.parent
+    version = version_dir.name
+    app_dir = get_app_versions_dir(base_dir)
+    if version_dir.parent != app_dir:
+        return exe_path
+    current_dir = app_dir / CURRENT_DIR_NAME
+    current_exe = current_dir / exe_path.name
+    try:
+        staged = (current_dir / CURRENT_VERSION_FILE).read_text(encoding="utf-8").strip()
+    except OSError:
+        staged = ""
+    if staged == version and current_exe.exists():
+        return current_exe
+
+    for leftover in app_dir.glob(_CURRENT_STAGING_PREFIX + "*"):
+        shutil.rmtree(leftover, ignore_errors=True)
+
+    staging_dir = app_dir / f"{_CURRENT_STAGING_PREFIX}new-{os.getpid()}"
+    old_dir = app_dir / f"{_CURRENT_STAGING_PREFIX}old-{os.getpid()}"
+    try:
+        shutil.copytree(version_dir, staging_dir, ignore=shutil.ignore_patterns(VERIFIED_MARKER, FAILED_MARKER))
+        (staging_dir / CURRENT_VERSION_FILE).write_text(version + "\n", encoding="utf-8")
+        if current_dir.exists():
+            # Fails while any file in it is in use, which leaves the running copy untouched.
+            current_dir.rename(old_dir)
+        staging_dir.rename(current_dir)
+    except OSError as exc:
+        logger.warning("Could not stage %s as the current version (%s); starting it in place", version, exc)
+        if old_dir.exists() and not current_dir.exists():
+            try:
+                old_dir.rename(current_dir)
+            except OSError:
+                pass
+        shutil.rmtree(staging_dir, ignore_errors=True)
+        return exe_path
+    shutil.rmtree(old_dir, ignore_errors=True)
+    logger.info("Staged version %s as the current version", version)
+    return current_exe
 
 
 def install_self_from_bundle(

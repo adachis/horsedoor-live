@@ -1,3 +1,3 @@
 """HorseDoor Live Windows tray application."""
 
-__version__ = "0.4.0"
+__version__ = "0.4.1"

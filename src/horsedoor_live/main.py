@@ -19,7 +19,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Load the configured speech model, transcribe a WAV via fake mic, and exit.",
     )
     parser.add_argument("--mic-probe", action="store_true", help="Try every microphone and print whether it captures.")
-    return parser.parse_args(argv)
+    # Ignore arguments meant for the launcher (--wait, --after-pid) instead of exiting on them,
+    # so an older launcher that passes them through can never stop the app from starting.
+    args, _unknown = parser.parse_known_args(argv)
+    return args
 
 
 def main(argv: list[str] | None = None) -> int:
