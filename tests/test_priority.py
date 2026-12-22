@@ -12,7 +12,13 @@ from types import SimpleNamespace
 import pytest
 
 from horsedoor_live import launcher
-from horsedoor_live.priority import NORMAL_PRIORITY_CLASS, normal_priority_creationflags, raise_to_normal_priority
+from horsedoor_live.priority import (
+    GPU_PRIORITY_BELOW_NORMAL,
+    NORMAL_PRIORITY_CLASS,
+    lower_gpu_priority,
+    normal_priority_creationflags,
+    raise_to_normal_priority,
+)
 
 IDLE = 0x00000040
 BELOW_NORMAL = 0x00004000
@@ -139,3 +145,30 @@ def test_a_process_started_below_normal_raises_itself_and_its_children_run_norma
     lines = out.read_text().splitlines()
     assert lines[0] == f"parent {BELOW_NORMAL} below normal {NORMAL_PRIORITY_CLASS}"
     assert f"child {NORMAL_PRIORITY_CLASS}" in lines
+
+
+def test_gpu_priority_is_lowered_through_the_scheduler_call():
+    calls: list[tuple[int, int]] = []
+    gdi = SimpleNamespace(D3DKMTSetProcessSchedulingPriorityClass=lambda h, c: calls.append((h, c)) or 0)
+    assert lower_gpu_priority(gdi, FakeKernel32(NORMAL_PRIORITY_CLASS)) is True
+    assert calls == [(-1, GPU_PRIORITY_BELOW_NORMAL)]
+    failing = SimpleNamespace(D3DKMTSetProcessSchedulingPriorityClass=lambda h, c: -1073741811)
+    assert lower_gpu_priority(failing, FakeKernel32(NORMAL_PRIORITY_CLASS)) is False
+
+
+@pytest.mark.skipif(os.name != "nt", reason="exercises the real Windows GPU scheduler call")
+def test_gpu_priority_really_drops_on_windows():
+    import ctypes
+
+    from horsedoor_live.priority import _load_gdi32, _load_kernel32
+
+    gdi, k = _load_gdi32(), _load_kernel32()
+    before = ctypes.c_int(-1)
+    gdi.D3DKMTGetProcessSchedulingPriorityClass(k.GetCurrentProcess(), ctypes.byref(before))
+    try:
+        assert lower_gpu_priority() is True
+        after = ctypes.c_int(-1)
+        assert gdi.D3DKMTGetProcessSchedulingPriorityClass(k.GetCurrentProcess(), ctypes.byref(after)) == 0
+        assert after.value == GPU_PRIORITY_BELOW_NORMAL
+    finally:
+        gdi.D3DKMTSetProcessSchedulingPriorityClass(k.GetCurrentProcess(), before.value)

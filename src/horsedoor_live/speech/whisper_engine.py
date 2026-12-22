@@ -8,6 +8,7 @@ import queue
 import re
 import threading
 import time
+import zlib
 from collections import deque
 from pathlib import Path
 from typing import Any, Callable, Protocol
@@ -23,6 +24,16 @@ logger = logging.getLogger("horsedoor_live.speech.whisper")
 
 SILERO_WINDOW_SAMPLES = 512
 SILERO_CONTEXT_SAMPLES = 64
+
+# Decode limits.  Speech runs about 5 tokens a second, so these leave room for fast talkers while
+# keeping a looping decode from running to Whisper's 448-token limit, which on a busy GPU once held
+# one 1.6-second clip for 34 seconds.
+MAX_TOKENS_BASE = 16
+MAX_TOKENS_PER_SECOND = 7.0
+MAX_TOKENS_CEILING = 220
+# Whisper's own test for a decode stuck repeating itself.
+LOOP_COMPRESSION_RATIO = 2.4
+LOOP_MIN_CHARS = 40
 
 _HALLUCINATION_EXACT: frozenset[str] = frozenset(
     {
@@ -65,6 +76,19 @@ _HALLUCINATION_PREFIXES: tuple[str, ...] = (
 _EDGE_PUNCT_RE = re.compile(r"^[\s.,!?;:'\"()\[\]\-…]+|[\s.,!?;:'\"()\[\]\-…]+$")
 
 
+def max_new_tokens_for(duration_s: float) -> int:
+    """Most tokens a clip of this length may decode to."""
+    return min(MAX_TOKENS_CEILING, MAX_TOKENS_BASE + int(MAX_TOKENS_PER_SECOND * max(0.0, duration_s)))
+
+
+def looks_like_decode_loop(text: str) -> bool:
+    """True when the text compresses like a decode repeating itself."""
+    raw = text.strip().encode("utf-8")
+    if len(raw) < LOOP_MIN_CHARS:
+        return False
+    return len(raw) / len(zlib.compress(raw)) > LOOP_COMPRESSION_RATIO
+
+
 class VadDetectorProtocol(Protocol):
     """Streaming 512-sample (32 ms at 16 kHz) voice-activity detector interface."""
 
@@ -81,6 +105,7 @@ class WhisperModelProtocol(Protocol):
         *,
         beam_size: int,
         hotwords: str | None,
+        max_new_tokens: int,
     ) -> str: ...
 
     def unload(self) -> None: ...
@@ -168,14 +193,19 @@ class FasterWhisperAdapter:
         *,
         beam_size: int,
         hotwords: str | None,
+        max_new_tokens: int,
     ) -> str:
         model = self._model
         if model is None:
             return ""
+        # One pass at temperature 0: no fallback re-decodes at higher temperatures, which turned a
+        # looping clip into six decodes of five candidates each.
         segments, _info = model.transcribe(
             audio,
             language="en",
             beam_size=beam_size,
+            temperature=0.0,
+            max_new_tokens=max_new_tokens,
             condition_on_previous_text=False,
             hotwords=hotwords,
             vad_filter=False,
@@ -518,11 +548,27 @@ class WhisperEngine(SpeechEngine):
             model = self._model
             if model is None or self._stop_event.is_set():
                 return "", 0.0, 0.0
-            text = model.transcribe_text(audio, beam_size=beam_size, hotwords=self._hotwords)
+            text = model.transcribe_text(
+                audio,
+                beam_size=beam_size,
+                hotwords=self._hotwords,
+                max_new_tokens=max_new_tokens_for(duration_s),
+            )
         elapsed = time.monotonic() - t0
         rtf = elapsed / duration_s
         self._last_rtf = rtf
-        return text.strip(), elapsed, rtf
+        text = text.strip()
+        if looks_like_decode_loop(text):
+            logger.info("Dropped a repeating decode (dur=%.2fs, elapsed=%.3fs)", duration_s, elapsed)
+            text = ""
+        return text, elapsed, rtf
+
+    def _final_beam_size(self) -> int:
+        """Five beams normally; one while transcription is falling behind, so it can catch up."""
+        queued_s = self._audio_queue.qsize() * 0.1
+        if self._last_rtf > 1.0 or queued_s > self._backpressure_lag_s:
+            return 1
+        return 5
 
     def _emit_closed_utterance(self) -> None:
         with self._state_lock:
@@ -534,7 +580,7 @@ class WhisperEngine(SpeechEngine):
             peak_rms = self._utterance_peak_rms
             mean_rms = float(np.sqrt(self._utterance_sq_sum / max(1, self._utterance_samples)))
 
-        text, elapsed, rtf = self._transcribe_locked(audio, beam_size=5)
+        text, elapsed, rtf = self._transcribe_locked(audio, beam_size=self._final_beam_size())
         if self._stop_event.is_set():
             self._clear_utterance_buffers()
             return

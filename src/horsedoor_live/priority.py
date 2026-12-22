@@ -50,3 +50,33 @@ def raise_to_normal_priority(kernel32: Any | None = None) -> str | None:
     if not kernel32.SetPriorityClass(handle, NORMAL_PRIORITY_CLASS):
         return None
     return lower
+
+
+GPU_PRIORITY_BELOW_NORMAL = 1  # D3DKMT_SCHEDULINGPRIORITYCLASS_BELOW_NORMAL
+
+
+def _load_gdi32() -> Any:
+    import ctypes
+    from ctypes import wintypes
+
+    gdi32 = ctypes.WinDLL("gdi32")
+    gdi32.D3DKMTSetProcessSchedulingPriorityClass.restype = ctypes.c_long
+    gdi32.D3DKMTSetProcessSchedulingPriorityClass.argtypes = [wintypes.HANDLE, ctypes.c_int]
+    gdi32.D3DKMTGetProcessSchedulingPriorityClass.restype = ctypes.c_long
+    gdi32.D3DKMTGetProcessSchedulingPriorityClass.argtypes = [wintypes.HANDLE, ctypes.POINTER(ctypes.c_int)]
+    return gdi32
+
+
+def lower_gpu_priority(gdi32: Any | None = None, kernel32: Any | None = None) -> bool:
+    """Ask Windows to run this process's GPU work, the caption model, behind the game and PRISM.
+
+    The CPU priority stays normal so captions keep running; only the GPU scheduling class drops, so
+    a long caption decode yields the GPU to the frames being streamed.  Returns True on success.
+    """
+    if gdi32 is None or kernel32 is None:
+        if os.name != "nt":
+            return False
+        gdi32 = gdi32 or _load_gdi32()
+        kernel32 = kernel32 or _load_kernel32()
+    status = gdi32.D3DKMTSetProcessSchedulingPriorityClass(kernel32.GetCurrentProcess(), GPU_PRIORITY_BELOW_NORMAL)
+    return int(status) == 0

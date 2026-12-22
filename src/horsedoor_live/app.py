@@ -28,7 +28,7 @@ from .constants import (
 )
 from .logging_setup import configure_logging
 from .obs_client import ObsClient
-from .priority import raise_to_normal_priority
+from .priority import lower_gpu_priority, raise_to_normal_priority
 from .privacy_gate import LiveGate
 from .relay_client import RelayClient
 from .screenshot_worker import ScreenshotWorker
@@ -720,6 +720,8 @@ class HorseDoorApp:
         raised_from = raise_to_normal_priority()
         if raised_from is not None:
             logger.info("Raised process priority from %s to normal", raised_from)
+        if lower_gpu_priority():
+            logger.info("GPU work set to below-normal priority so streaming and games come first")
 
         if getattr(sys, "frozen", False):
             exe_dir = Path(sys.executable).resolve().parent

@@ -34,7 +34,13 @@ from horsedoor_live.speech.assets import (
 )
 from horsedoor_live.speech.capture import MicCapture
 from horsedoor_live.speech.filter import CaptionPipeline
-from horsedoor_live.speech.whisper_engine import WhisperEngine, is_quiet_hallucination
+from horsedoor_live.speech.whisper_engine import (
+    FasterWhisperAdapter,
+    WhisperEngine,
+    is_quiet_hallucination,
+    looks_like_decode_loop,
+    max_new_tokens_for,
+)
 from horsedoor_live.ui.settings_window import captions_label_to_mode, captions_mode_to_label
 from horsedoor_live.ui.tray import TrayController
 
@@ -89,13 +95,23 @@ class FakeWhisperModel:
         self.calls: list[dict] = []
         self.unloaded = False
 
-    def transcribe_text(self, audio: np.ndarray, *, beam_size: int, hotwords: str | None) -> str:
+    def transcribe_text(
+        self, audio: np.ndarray, *, beam_size: int, hotwords: str | None, max_new_tokens: int = 0
+    ) -> str:
         if self._delay_s > 0:
             time.sleep(self._delay_s)
         if self._raise_on_transcribe is not None:
             raise self._raise_on_transcribe
         rms = float(np.sqrt(np.mean(np.square(audio)))) if audio.size else 0.0
-        self.calls.append({"samples": int(audio.size), "beam_size": beam_size, "hotwords": hotwords, "rms": rms})
+        self.calls.append(
+            {
+                "samples": int(audio.size),
+                "beam_size": beam_size,
+                "hotwords": hotwords,
+                "rms": rms,
+                "max_new_tokens": max_new_tokens,
+            }
+        )
         if len(self._responses) > 1:
             return self._responses.pop(0)
         return self._responses[0]
@@ -740,3 +756,82 @@ def test_stop_during_model_load_never_opens_the_microphone(tmp_path):
     assert not mic.is_open
     assert engine._model is None
     assert engine._worker_thread is None
+
+
+def test_decode_limits_scale_with_clip_length_and_spot_loops():
+    assert max_new_tokens_for(1.0) == 23
+    assert max_new_tokens_for(15.0) == 121
+    assert max_new_tokens_for(120.0) == 220
+    assert looks_like_decode_loop("I'm going to the store. " * 8) is True
+    assert looks_like_decode_loop("Okay, let's push the point together and stay grouped up this time.") is False
+    assert looks_like_decode_loop("no no no no") is False
+
+
+def test_adapter_decodes_once_at_temperature_zero_with_a_token_cap():
+    seen: dict = {}
+
+    class _Inner:
+        def transcribe(self, audio, **kwargs):
+            seen.update(kwargs)
+            return iter([type("Seg", (), {"text": " hello "})()]), None
+
+    adapter = FasterWhisperAdapter.__new__(FasterWhisperAdapter)
+    adapter._model = _Inner()
+    text = adapter.transcribe_text(np.zeros(1600, dtype=np.float32), beam_size=5, hotwords="HorseDoor", max_new_tokens=30)
+    assert text == "hello"
+    assert seen["temperature"] == 0.0
+    assert seen["max_new_tokens"] == 30
+    assert seen["beam_size"] == 5
+
+
+def test_final_beam_drops_to_one_while_falling_behind():
+    import queue as _queue
+
+    engine = WhisperEngine.__new__(WhisperEngine)
+    engine._audio_queue = _queue.Queue()
+    engine._backpressure_lag_s = 1.5
+    engine._last_rtf = 0.4
+    assert engine._final_beam_size() == 5
+    engine._last_rtf = 2.0
+    assert engine._final_beam_size() == 1
+    engine._last_rtf = 0.4
+    for _ in range(20):  # 2 s of queued audio
+        engine._audio_queue.put(np.zeros(1600, dtype=np.float32))
+    assert engine._final_beam_size() == 1
+
+
+def test_a_repeating_decode_is_dropped_and_every_call_carries_a_token_cap(tmp_path, caplog):
+    streams: list[FakeAudioStream] = []
+    mic = MicCapture(stream_factory=lambda **kw: streams.append(FakeAudioStream(**kw)) or streams[-1], device_lister=lambda: [])
+    assets = _make_offline_assets(tmp_path, gpu=True)
+    loop = "I'm going to the store. " * 8
+    fake_model = FakeWhisperModel([loop, "Push the point."])
+    finals: list[tuple[int, str]] = []
+
+    engine = WhisperEngine(
+        mic_capture=mic,
+        asset_manager=assets,
+        captions_mode="large",
+        model_loader=lambda *_args: fake_model,
+        vad_factory=lambda: LevelVad(0.05),
+        on_final=lambda uid, txt: finals.append((uid, txt)),
+        silence_close_ms=300,
+        gpu_interim_interval_s=999.0,
+    )
+    caplog.set_level(logging.INFO, logger="horsedoor_live.speech.whisper")
+    engine.start(None)
+    speech = np.full(1600, 0.2, dtype=np.float32)
+    silence = np.zeros(1600, dtype=np.float32)
+    for _ in range(2):
+        for _ in range(4):
+            streams[0].push(speech)
+        for _ in range(5):
+            streams[0].push(silence)
+        time.sleep(0.2)
+    assert _wait_until(lambda: len(fake_model.calls) >= 2)
+    assert _wait_until(lambda: len(finals) >= 1)
+    engine.stop()
+
+    assert [t for _, t in finals] == ["Push the point."]
+    assert "Dropped a repeating decode" in caplog.text
+    assert all(0 < c["max_new_tokens"] <= 220 for c in fake_model.calls)
