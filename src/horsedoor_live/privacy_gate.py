@@ -60,6 +60,7 @@ class LiveGate:
         self._obs_error: str | None = None
         self._relay_connected = False
         self._relay_error: str | None = None
+        self._relay_yielding = False
         self._twitch_live = False
         self._manual = False
         self._was_live = False
@@ -149,8 +150,9 @@ class LiveGate:
         twitch_live: bool | None = None,
         error: str | None = None,
         clear_error: bool = False,
+        yielding: bool | None = None,
     ) -> GateSnapshot:
-        """Update relay connection/Twitch state and apply any live-gate transition."""
+        """Update the relay state and apply any live-gate transition."""
         with self._lock:
             if connected is not None:
                 self._relay_connected = connected
@@ -158,6 +160,8 @@ class LiveGate:
                     self._twitch_live = False
             if twitch_live is not None:
                 self._twitch_live = bool(twitch_live) and self._relay_connected
+            if yielding is not None:
+                self._relay_yielding = yielding
             if clear_error:
                 self._relay_error = None
             elif error is not None:
@@ -185,6 +189,9 @@ class LiveGate:
         elif is_live:
             tray_state = TrayState.LIVE
             status_text = "Captions on (turned on by hand)"
+        elif self._relay_yielding:
+            tray_state = TrayState.NOT_LIVE
+            status_text = "Not live (HorseDoor Live is running on another PC)"
         elif error_reason is not None:
             tray_state = TrayState.ERROR
             status_text = f"Not live ({error_reason})"

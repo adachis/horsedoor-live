@@ -59,10 +59,14 @@ def main(argv: list[str] | None = None) -> int:
 
         return run_speech_self_test(Path(args.speech_self_test))
 
-    from .app import HorseDoorApp
+    from .single_instance import allow_startup
 
-    app = HorseDoorApp()
-    return app.run()
+    with allow_startup() as allowed:
+        if not allowed:
+            return 0
+        from .app import HorseDoorApp
+
+        return HorseDoorApp().run()
 
 
 if __name__ == "__main__":

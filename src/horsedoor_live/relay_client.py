@@ -9,7 +9,7 @@ import logging
 from typing import Any, Awaitable, Callable
 
 import websockets
-from websockets.exceptions import InvalidStatus
+from websockets.exceptions import ConnectionClosed, InvalidStatus
 
 from . import __version__
 from .constants import (
@@ -22,6 +22,9 @@ from .constants import (
 from .privacy_gate import GateSnapshot, LiveGate
 
 logger = logging.getLogger("horsedoor_live.relay")
+
+_REPLACED_CLOSE_CODE = 4000
+_BACKOFF_RESET_SECONDS = 60.0
 
 
 class RelayClient:
@@ -55,6 +58,7 @@ class RelayClient:
         self._send_lock = asyncio.Lock()
         self._stop_event = asyncio.Event()
         self._reconnect_event = asyncio.Event()
+        self._yielding = False
         self._loop: asyncio.AbstractEventLoop | None = None
         self._room: str | None = None
 
@@ -97,10 +101,33 @@ class RelayClient:
         else:
             self._reconnect_event.set()
 
-    def notify_gate_change(self, _snapshot: GateSnapshot) -> None:
-        """Schedule an immediate status message when the live gate state changes."""
-        if self._ws is not None and self._loop is not None and self._loop.is_running():
-            self._loop.call_soon_threadsafe(lambda: asyncio.create_task(self.send_status()))
+    def notify_gate_change(self, snapshot: GateSnapshot) -> None:
+        """Send an immediate status update or wake a connection that yielded."""
+        loop = self._loop
+        wants_relay = snapshot.obs_streaming or snapshot.manual
+        if loop is not None and loop.is_running() and (self._ws is not None or wants_relay):
+            loop.call_soon_threadsafe(self._on_gate_change, wants_relay)
+
+    def _on_gate_change(self, wants_relay: bool) -> None:
+        if self._yielding and wants_relay:
+            self._reconnect_event.set()
+        elif self._ws is not None:
+            asyncio.create_task(self.send_status())
+
+    async def _wait_while_replaced(self) -> None:
+        self._yielding = True
+        try:
+            logger.info("Yielding relay connection to another PC")
+            self._gate.update_relay(yielding=True)
+            # Observe a local start that raced the disconnect, even if its callback ran earlier.
+            snapshot = self._gate.snapshot()
+            if not (snapshot.obs_streaming or snapshot.manual):
+                await self._reconnect_event.wait()
+        finally:
+            self._yielding = False
+            self._gate.update_relay(yielding=False)
+        if not self._stop_event.is_set():
+            logger.info("Resuming relay connection after yielding")
 
     async def send_json(self, payload: dict[str, Any]) -> bool:
         ws = self._ws
@@ -224,11 +251,13 @@ class RelayClient:
 
             headers = {"Authorization": f"Bearer {token}"}
             heartbeat_task: asyncio.Task[None] | None = None
+            connected_at: float | None = None
+            replaced = False
 
             try:
                 async with websockets.connect(url, additional_headers=headers, ping_interval=None) as ws:
+                    connected_at = self._loop.time()
                     self._ws = ws
-                    delay = self._backoff_min
                     logger.info("Relay connected")
                     self._gate.update_relay(connected=True, clear_error=True)
                     await self.send_status()
@@ -238,6 +267,7 @@ class RelayClient:
                         if self._stop_event.is_set():
                             break
                         await self._handle_message(message)
+                    replaced = ws.close_code == _REPLACED_CLOSE_CODE
             except asyncio.CancelledError:
                 raise
             except InvalidStatus as exc:
@@ -249,9 +279,21 @@ class RelayClient:
                     logger.warning("Relay HTTP error status=%s", status_code)
                     self._gate.update_relay(connected=False, twitch_live=False, error="Relay unavailable")
             except Exception as exc:
-                logger.warning("Relay disconnected (%s)", type(exc).__name__)
-                self._gate.update_relay(connected=False, twitch_live=False, error="Relay unreachable")
+                replaced = (
+                    isinstance(exc, ConnectionClosed)
+                    and exc.rcvd is not None
+                    and exc.rcvd.code == _REPLACED_CLOSE_CODE
+                )
+                if not replaced:
+                    logger.warning("Relay disconnected (%s)", type(exc).__name__)
+                    self._gate.update_relay(connected=False, twitch_live=False, error="Relay unreachable")
             finally:
+                # Only a connection that keeps getting replaced slows down.  An ordinary drop retries
+                # quickly every time, because captions are off until the relay is back.
+                if connected_at is not None and (
+                    not replaced or self._loop.time() - connected_at >= _BACKOFF_RESET_SECONDS
+                ):
+                    delay = self._backoff_min
                 if heartbeat_task is not None:
                     heartbeat_task.cancel()
                     try:
@@ -266,6 +308,12 @@ class RelayClient:
             if self._reconnect_event.is_set():
                 delay = self._backoff_min
                 continue
+
+            if replaced:
+                snapshot = self._gate.snapshot()
+                if not (snapshot.obs_streaming or snapshot.manual):
+                    await self._wait_while_replaced()
+                    continue
 
             try:
                 await asyncio.wait_for(self._reconnect_event.wait(), timeout=delay)

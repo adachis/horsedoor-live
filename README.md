@@ -29,6 +29,8 @@ Privacy is enforced by a strict two-part live gate:
 
 Updates are checked automatically at startup and every 6 hours while you are not live.  You can also check manually from the tray menu.
 
+Only one copy runs in each Windows session, so look for the tray icon near the clock if HorseDoor Live is already running.
+
 ## Turn on the OBS WebSocket server
 
 HorseDoor Live connects to OBS locally at `ws://127.0.0.1:4455` using OBS Studio's built-in WebSocket server (OBS 28 or newer):
@@ -67,6 +69,8 @@ When the Settings window opens on first run (or anytime from the tray menu -> **
 - **Yellow:** Attention needed (for example, OBS is unreachable, the OBS password is wrong, or the relay token was rejected).
 
 **Captions on now (not streaming)** in the tray menu turns captions on by hand while you are not streaming, for testing the overlay or captioning off-stream.  It opens the microphone only, never takes screenshots, shows a red icon with "Captions on (turned on by hand)", and stays on until you uncheck it or quit the app.
+
+If another PC takes over the relay connection while this PC is idle, the tray shows "Not live (HorseDoor Live is running on another PC)" and reconnects when you start streaming in OBS, turn on captions by hand, or save Settings.
 
 Right-click the tray icon to copy the captions overlay URL for OBS, open Settings, check for updates, open the log folder, or quit.
 
