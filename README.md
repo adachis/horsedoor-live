@@ -59,6 +59,7 @@ When the Settings window opens on first run (or anytime from the tray menu -> **
 ## Live captions and first-run downloads
 
 - **Voice-activity segmentation:** Silero VAD opens an utterance when speech begins, emits interim captions roughly every 0.8 seconds on GPU (2.0 seconds on CPU when keeping up), and emits a final caption after about 600 ms of silence or 15 seconds of continuous speech.
+- **Busy graphics card:** When a game keeps the GPU busy, live captions update less often and finished captions use a lighter decode, so the game and stream get more of it.  Captions speed up again as soon as the GPU has room.
 - **Model unloading:** Whisper loads when both OBS and Twitch are live and unloads as soon as the stream ends, freeing all VRAM.
 - **First-run downloads:** Speech models and NVIDIA CUDA runtime DLLs are downloaded in the background into `%LOCALAPPDATA%\HorseDoorLive\` with pinned SHA-256 verification (about 2.7 GB total for GPU Large including cuBLAS 12 and cuDNN 9 DLLs, or about 464 MB for CPU Small).
 

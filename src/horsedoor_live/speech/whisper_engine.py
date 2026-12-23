@@ -76,6 +76,14 @@ _HALLUCINATION_PREFIXES: tuple[str, ...] = (
 _EDGE_PUNCT_RE = re.compile(r"^[\s.,!?;:'\"()\[\]\-…]+|[\s.,!?;:'\"()\[\]\-…]+$")
 
 
+# A single-beam decode takes well under this long when the GPU has room.  Slower than this means the
+# game or the stream needs the GPU, so captions do less until decodes are quick again.
+BUSY_GPU_DECODE_S = 0.4
+# Rest this many times as long as the last decode took, so live updates use at most a fifth of the GPU.
+LIVE_UPDATE_REST_RATIO = 4.0
+MAX_LIVE_UPDATE_REST_S = 4.0
+
+
 def max_new_tokens_for(duration_s: float) -> int:
     """Most tokens a clip of this length may decode to."""
     return min(MAX_TOKENS_CEILING, MAX_TOKENS_BASE + int(MAX_TOKENS_PER_SECOND * max(0.0, duration_s)))
@@ -314,6 +322,7 @@ class WhisperEngine(SpeechEngine):
         self._backpressure_warned = False
         self._backpressure_active = False
         self._last_rtf = 0.0
+        self._single_beam_s = 0.0
         self._cuda_fallback_logged = False
         self._interims_skipped = 0
 
@@ -431,6 +440,7 @@ class WhisperEngine(SpeechEngine):
             self._backpressure_warned = False
             self._backpressure_active = False
             self._last_rtf = 0.0
+            self._single_beam_s = 0.0
             self._cuda_fallback_logged = False
             self._interims_skipped = 0
             self._clear_utterance_buffers()
@@ -565,6 +575,8 @@ class WhisperEngine(SpeechEngine):
         elapsed = time.monotonic() - t0
         rtf = elapsed / duration_s
         self._last_rtf = rtf
+        if beam_size == 1:
+            self._single_beam_s = elapsed
         text = text.strip()
         if looks_like_decode_loop(text):
             logger.info("Dropped a repeating decode (dur=%.2fs, elapsed=%.3fs)", duration_s, elapsed)
@@ -572,11 +584,20 @@ class WhisperEngine(SpeechEngine):
         return text, elapsed, rtf
 
     def _final_beam_size(self) -> int:
-        """Five beams normally; one while transcription is falling behind, so it can catch up."""
+        """Five beams normally; one while the GPU is busy or transcription is falling behind."""
         queued_s = self._audio_queue.qsize() * 0.1
         if self._last_rtf > 1.0 or queued_s > self._backpressure_lag_s:
             return 1
+        if self._active_device == "cuda" and self._single_beam_s > BUSY_GPU_DECODE_S:
+            return 1
         return 5
+
+    def _live_update_interval(self, active_device: str | None) -> float:
+        """How long to wait after one live update before the next, longer while the GPU is busy."""
+        if active_device != "cuda":
+            return self._cpu_interim_interval_s
+        rest = min(LIVE_UPDATE_REST_RATIO * self._single_beam_s, MAX_LIVE_UPDATE_REST_S)
+        return max(self._gpu_interim_interval_s, rest)
 
     def _emit_closed_utterance(self) -> None:
         with self._state_lock:
@@ -626,9 +647,8 @@ class WhisperEngine(SpeechEngine):
             uid = self._open_uid
             active_device = self._active_device
 
-        interval = self._gpu_interim_interval_s if active_device == "cuda" else self._cpu_interim_interval_s
         now = time.monotonic()
-        if now - last_interim_at < interval:
+        if now - last_interim_at < self._live_update_interval(active_device):
             return last_interim_at
 
         queued_s = self._audio_queue.qsize() * 0.1

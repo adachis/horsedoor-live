@@ -26,6 +26,7 @@ from horsedoor_live.settings import (
     normalize_captions_mode,
     save_settings,
 )
+from horsedoor_live.speech import whisper_engine
 from horsedoor_live.speech.assets import (
     PinnedFile,
     PinnedModelSpec,
@@ -790,6 +791,8 @@ def test_final_beam_drops_to_one_while_falling_behind():
     engine = WhisperEngine.__new__(WhisperEngine)
     engine._audio_queue = _queue.Queue()
     engine._backpressure_lag_s = 1.5
+    engine._active_device = "cuda"
+    engine._single_beam_s = 0.0
     engine._last_rtf = 0.4
     assert engine._final_beam_size() == 5
     engine._last_rtf = 2.0
@@ -798,6 +801,78 @@ def test_final_beam_drops_to_one_while_falling_behind():
     for _ in range(20):  # 2 s of queued audio
         engine._audio_queue.put(np.zeros(1600, dtype=np.float32))
     assert engine._final_beam_size() == 1
+
+
+def _run_ten_seconds_of_speech(tmp_path, decode_s, *, gpu=True):
+    """Speak for 10 simulated seconds with decodes that take `decode_s`.  Returns the decode start times and beams."""
+    now = [100.0]
+    decodes: list[tuple[float, int]] = []
+
+    class TimedModel:
+        def transcribe_text(self, audio, *, beam_size, hotwords, max_new_tokens=0):
+            decodes.append((now[0] - 100.0, beam_size))
+            now[0] += decode_s(now[0] - 100.0) if callable(decode_s) else decode_s
+            return "words"
+
+        def unload(self):
+            pass
+
+    engine = WhisperEngine(
+        mic_capture=MicCapture(stream_factory=lambda **kw: FakeAudioStream(**kw), device_lister=lambda: []),
+        asset_manager=_make_offline_assets(tmp_path, gpu=gpu),
+    )
+    engine._model, engine._active_device = TimedModel(), "cuda" if gpu else "cpu"
+    engine._open_uid, engine._utterance_frames = 1, [np.full(16000 * 5, 0.2, dtype=np.float32)]
+    engine._utterance_samples = 16000 * 5
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(whisper_engine.time, "monotonic", lambda: now[0])
+        last = now[0]
+        while now[0] < 110.0:
+            last = engine._maybe_emit_interim(last)
+            now[0] += 0.05
+        decodes.append((now[0] - 100.0, engine._final_beam_size()))
+    return decodes
+
+
+def test_live_captions_keep_their_pace_when_the_gpu_has_room(tmp_path):
+    *live, (_, final_beam) = _run_ten_seconds_of_speech(tmp_path, 0.15)
+    assert len(live) >= 9
+    assert final_beam == 5
+
+
+def test_live_captions_use_at_most_a_fifth_of_a_busy_gpu(tmp_path):
+    *live, (_, final_beam) = _run_ten_seconds_of_speech(tmp_path, 0.6)
+    assert 3 <= len(live) <= 4  # 0.6 s of work, then a 2.4 s rest.
+    assert final_beam == 1
+
+
+def test_live_captions_never_wait_more_than_four_seconds_and_recover_at_once(tmp_path):
+    *live, (_, final_beam) = _run_ten_seconds_of_speech(tmp_path, lambda t: 2.0 if t < 2 else 0.15)
+    starts = [start for start, _ in live]
+    assert 5.9 <= starts[1] - starts[0] <= 6.2  # 2 s of work, then the 4 s limit.
+    assert starts[2] - starts[1] < 1.1
+    assert final_beam == 5
+
+
+def test_a_final_at_one_beam_shows_when_the_gpu_is_free_again(tmp_path):
+    """Short utterances may never reach a live update, so their finals have to end the slowdown."""
+    engine = WhisperEngine(
+        mic_capture=MicCapture(stream_factory=lambda **kw: FakeAudioStream(**kw), device_lister=lambda: []),
+        asset_manager=_make_offline_assets(tmp_path, gpu=True),
+    )
+    engine._model, engine._active_device, engine._single_beam_s = FakeWhisperModel(["short"]), "cuda", 1.5
+    beams = []
+    for uid in (1, 2):
+        engine._open_uid, engine._utterance_frames = uid, [np.full(16000, 0.2, dtype=np.float32)]
+        beams.append(engine._final_beam_size())
+        engine._emit_closed_utterance()
+    assert beams == [1, 5]
+
+
+def test_cpu_captions_keep_their_own_pace_and_beams(tmp_path):
+    *live, (_, final_beam) = _run_ten_seconds_of_speech(tmp_path, 1.0, gpu=False)
+    assert len(live) == 3  # 1 s of work, then the usual 2 s rest.
+    assert final_beam == 5
 
 
 def test_a_repeating_decode_is_dropped_and_every_call_carries_a_token_cap(tmp_path, caplog):
