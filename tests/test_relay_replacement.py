@@ -466,3 +466,57 @@ async def test_settings_saved_during_a_handshake_are_used():
         finally:
             client.stop()
             await asyncio.wait_for(task, 2)
+
+
+@pytest.mark.asyncio
+async def test_a_connection_that_goes_silent_is_replaced(monkeypatch):
+    """The network can drop a connection without telling the app, which then sends captions nowhere."""
+    monkeypatch.setattr(relay_client, "_KEEPALIVE_INTERVAL_SECONDS", 0.2, raising=False)
+    monkeypatch.setattr(relay_client, "_KEEPALIVE_TIMEOUT_SECONDS", 0.4, raising=False)
+    monkeypatch.setattr(relay_client, "_CLOSE_TIMEOUT_SECONDS", 0.2, raising=False)
+    connections, silent = [], []
+
+    async def handler(connection):
+        connections.append(connection)
+        await connection.send('{"type": "hello", "twitch_live": true}')
+        await connection.wait_closed()
+
+    async def forward(reader, writer, number):
+        while data := await reader.read(65536):
+            if number not in silent:
+                writer.write(data)
+
+    async with websockets.serve(handler, "127.0.0.1", 0, ping_interval=None) as server:
+        port = server.sockets[0].getsockname()[1]
+        accepted, tasks = [], []
+
+        async def accept(reader, writer):
+            number = len(accepted)
+            accepted.append(number)
+            up_reader, up_writer = await asyncio.open_connection("127.0.0.1", port)
+            tasks.extend([
+                asyncio.create_task(forward(reader, up_writer, number)),
+                asyncio.create_task(forward(up_reader, writer, number)),
+            ])
+
+        proxy = await asyncio.start_server(accept, "127.0.0.1", 0)
+        gate = LiveGate()
+        client = RelayClient(
+            gate,
+            get_url=lambda: f"ws://127.0.0.1:{proxy.sockets[0].getsockname()[1]}",
+            get_token=lambda: "local-test-token",
+            backoff_min=0.05,
+        )
+        task = asyncio.create_task(client.run())
+        try:
+            await eventually(lambda: gate.snapshot().twitch_live)
+            await asyncio.sleep(1.0)
+            assert len(accepted) == 1  # A healthy connection stays up.
+            silent.append(0)
+            await eventually(lambda: len(accepted) == 2 and gate.snapshot().twitch_live, timeout=3)
+        finally:
+            client.stop()
+            await asyncio.wait_for(task, 3)
+            proxy.close()
+            for forwarder in tasks:
+                forwarder.cancel()

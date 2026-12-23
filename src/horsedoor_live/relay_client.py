@@ -26,6 +26,11 @@ logger = logging.getLogger("horsedoor_live.relay")
 _REPLACED_CLOSE_CODE = 4000
 _BACKOFF_RESET_SECONDS = 60.0
 _LIVE_RETRY_SECONDS = 5.0
+# A dropped network path can leave a connection that looks open, and captions sent into it are lost.
+# The timeout leaves room for a PC that stalls for a few seconds while a game loads.
+_KEEPALIVE_INTERVAL_SECONDS = 5.0
+_KEEPALIVE_TIMEOUT_SECONDS = 10.0
+_CLOSE_TIMEOUT_SECONDS = 2.0
 
 
 class RelayClient:
@@ -277,7 +282,13 @@ class RelayClient:
             rejected = False
 
             try:
-                async with websockets.connect(url, additional_headers=headers, ping_interval=None) as ws:
+                async with websockets.connect(
+                    url,
+                    additional_headers=headers,
+                    ping_interval=_KEEPALIVE_INTERVAL_SECONDS,
+                    ping_timeout=_KEEPALIVE_TIMEOUT_SECONDS,
+                    close_timeout=_CLOSE_TIMEOUT_SECONDS,
+                ) as ws:
                     if self._reconnect_event.is_set():
                         # Settings were saved, or the app is quitting, while this was connecting.
                         delay = self._backoff_min
