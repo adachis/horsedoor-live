@@ -244,3 +244,18 @@ def test_launcher_gives_a_slow_exit_minutes_but_never_waits_forever(tmp_path, mo
                   popen=lambda cmd, **_kwargs: started.append(cmd))
     assert 300 <= timeouts[0] <= 600
     assert len(started) == 1
+
+
+def test_an_update_replaces_current_when_the_app_started_the_launcher_from_there(tmp_path, monkeypatch):
+    """The app runs in app\\current\\ and the launcher inherits that folder, which Windows then won't rename."""
+    stage_current_version(_make_version(tmp_path, "0.4.1"), base_dir=tmp_path)
+    _make_version(tmp_path, "0.4.2")
+    current = tmp_path / "app" / CURRENT_DIR_NAME
+    monkeypatch.chdir(current)
+
+    started = []
+    launcher.main([], base_dir=tmp_path, popen=lambda cmd, **kwargs: started.append((cmd, kwargs["cwd"])))
+
+    assert started == [([str(current / "HorseDoorLive.exe")], str(current))]
+    assert (current / "HorseDoorLive.exe").read_text(encoding="utf-8") == "exe-0.4.2"
+    assert Path.cwd() == tmp_path.resolve()

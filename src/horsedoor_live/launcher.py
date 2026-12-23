@@ -113,6 +113,12 @@ def main(
         wait_for_exit(after_pid)
 
     app_data = get_app_data_dir(base_dir)
+    # After an update the app starts this from app\current\, and Windows won't rename a folder that
+    # is a running program's working folder.
+    try:
+        os.chdir(app_data)
+    except OSError:
+        pass
     exe_path = select_launch_version(base_dir=app_data)
     if exe_path is None or not exe_path.exists():
         return 1
