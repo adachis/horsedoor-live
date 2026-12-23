@@ -15,6 +15,8 @@ Privacy is enforced by a strict two-part live gate:
   - The app only stays connected to the relay to learn Twitch status, watches OBS status, and checks for updates.
 - **When a stream ends:**
   - The microphone stream closes within 2 seconds and any buffered audio is dropped unsent.
+- **During a stream:**
+  - The app records program names (exe names) and load numbers to help explain overload.  These files stay on this PC in `%LOCALAPPDATA%\HorseDoorLive\logs\load\`.  They contain no window titles, paths, command lines, user names, or caption text.
 - **No media on disk or in logs:**
   - Audio, screenshots, and caption text are never written to disk or to log files.
   - Logs (`%LOCALAPPDATA%\HorseDoorLive\logs\`) only contain state changes, counts, versions, and errors.

@@ -341,6 +341,14 @@ class WhisperEngine(SpeechEngine):
     def queued_chunks(self) -> int:
         return self._audio_queue.qsize()
 
+    @property
+    def load_stats(self) -> tuple[float, float]:
+        queue = self._audio_queue
+        with queue.mutex:
+            chunks = list(queue.queue)
+        samples = sum(chunk.size for chunk in chunks)
+        return samples / self._sample_rate, self._last_rtf
+
     def set_captions_mode(self, mode: str) -> None:
         with self._state_lock:
             self._captions_mode = (mode or "large").strip().lower()

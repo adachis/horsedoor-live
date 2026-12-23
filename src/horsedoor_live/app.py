@@ -9,6 +9,7 @@ import sys
 import threading
 import time
 import wave
+from concurrent.futures import CancelledError
 from pathlib import Path
 from typing import Callable
 
@@ -28,6 +29,7 @@ from .constants import (
 )
 from .logging_setup import configure_logging
 from .obs_client import ObsClient
+from .overload import ObsLoadStats, OverloadMonitor
 from .priority import lower_gpu_priority, raise_to_normal_priority
 from .privacy_gate import LiveGate
 from .relay_client import RelayClient
@@ -49,6 +51,7 @@ from .launcher import AFTER_PID_ARG, spawn_detached
 from .updater import Updater, install_self_from_bundle
 
 logger = logging.getLogger("horsedoor_live.app")
+LOAD_OBS_TIMEOUT_SECONDS = 2.0
 
 
 def _is_windows() -> bool:
@@ -349,6 +352,11 @@ class HorseDoorApp:
             get_url=self._get_obs_url,
             get_password=self._secrets.get_obs_password,
         )
+        self._overload = OverloadMonitor(
+            self._logs_dir / "load",
+            get_obs=self._get_load_obs,
+            get_captions=lambda: self._engine.load_stats,
+        )
         self._screenshots = ScreenshotWorker(
             gate=self._gate,
             capture_jpeg=self._obs.capture_program_jpeg,
@@ -470,6 +478,8 @@ class HorseDoorApp:
             loop.call_soon_threadsafe(lambda: asyncio.create_task(self._relay.send_final(uid, text)))
 
     def _on_enter_live(self) -> None:
+        if self._gate.stream_live:
+            self._overload.start()
         with self._settings_lock:
             mic_device = self._settings.mic_device
             captions_mode = self._settings.captions_mode
@@ -492,6 +502,7 @@ class HorseDoorApp:
 
     def _on_exit_live(self) -> None:
         t0 = time.monotonic()
+        self._overload.stop()
         self._pending_live_start = False
         try:
             self._engine.stop()
@@ -503,8 +514,32 @@ class HorseDoorApp:
         logger.info("Microphone closed in %.3fs", elapsed)
 
     def _on_gate_change(self, snapshot) -> None:
+        # A stream can start or end while manual captions keep the microphone open.
+        if snapshot.manual:
+            if snapshot.stream_live:
+                self._overload.start()
+            else:
+                self._overload.stop()
         self._relay.notify_gate_change(snapshot)
         self._tray.update_gate(snapshot)
+
+    def _get_load_obs(self) -> ObsLoadStats | None:
+        loop = self._loop
+        if loop is None or not loop.is_running():
+            return None
+        request = self._obs.get_load_stats()
+        try:
+            future = asyncio.run_coroutine_threadsafe(request, loop)
+        except RuntimeError:
+            request.close()
+            return None
+        try:
+            return future.result(timeout=LOAD_OBS_TIMEOUT_SECONDS)
+        except TimeoutError:
+            future.cancel()
+            return None
+        except (CancelledError, Exception):
+            return None
 
     def open_settings(self) -> None:
         """Open the tkinter Settings dialog and apply saved changes."""
@@ -699,6 +734,7 @@ class HorseDoorApp:
     def shutdown(self) -> None:
         """Cleanly close mic, networking loops, and tray icon."""
         self._stop_requested.set()
+        self._overload.close()
         try:
             self._engine.stop()
         except Exception:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import logging
+import math
 import re
 from typing import Callable
 
@@ -18,6 +19,7 @@ from .constants import (
     SCREENSHOT_QUALITY,
     SCREENSHOT_WIDTH,
 )
+from .overload import ObsLoadStats
 from .privacy_gate import LiveGate
 
 logger = logging.getLogger("horsedoor_live.obs")
@@ -54,6 +56,7 @@ class ObsClient:
         self._stop_event = asyncio.Event()
         self._reconnect_event = asyncio.Event()
         self._screenshot_lock = asyncio.Lock()
+        self._load_tasks: set[asyncio.Task[object]] = set()
 
     @staticmethod
     def _default_ws_factory(
@@ -77,17 +80,26 @@ class ObsClient:
         else:
             self._reconnect_event.set()
 
+    def _cancel_load_tasks(self) -> None:
+        for task in list(self._load_tasks):
+            task.cancel()
+
     def stop(self) -> None:
         """Signal the connection loop to stop."""
         loop = self._loop
         if loop is not None and loop.is_running():
-            loop.call_soon_threadsafe(self._stop_event.set)
-            loop.call_soon_threadsafe(self._reconnect_event.set)
+            def _do_stop() -> None:
+                self._stop_event.set()
+                self._reconnect_event.set()
+                self._cancel_load_tasks()
+
+            loop.call_soon_threadsafe(_do_stop)
         else:
             self._stop_event.set()
             self._reconnect_event.set()
 
     async def _safe_disconnect(self, ws: simpleobsws.WebSocketClient) -> None:
+        self._cancel_load_tasks()
         try:
             await ws.disconnect()
         except Exception:
@@ -159,6 +171,54 @@ class ObsClient:
                 delay = self._backoff_min
             except asyncio.TimeoutError:
                 delay = min(self._backoff_max, delay * 2)
+
+    async def get_load_stats(self) -> ObsLoadStats | None:
+        """Read whichever load fields the connected OBS server exposes."""
+        ws = self._ws
+        if ws is None or not ws.is_identified():
+            return None
+
+        task = asyncio.current_task()
+        if task is not None:
+            self._load_tasks.add(task)
+        try:
+            async def read(name: str) -> dict:
+                try:
+                    response = await ws.call(simpleobsws.Request(name))
+                    if response.ok() and isinstance(response.responseData, dict):
+                        return response.responseData
+                except Exception:
+                    pass
+                return {}
+
+            def count(data: dict, field: str) -> int | None:
+                value = data.get(field)
+                if type(value) is int and value >= 0:
+                    return value
+                if type(value) is float and value >= 0 and value.is_integer():
+                    return int(value)
+                return None
+
+            stats, stream = await asyncio.gather(read("GetStats"), read("GetStreamStatus"))
+            if ws is not self._ws or not (stats or stream):
+                return None
+            congestion = stream.get("outputCongestion")
+            if type(congestion) not in (int, float) or congestion < 0 or not math.isfinite(congestion):
+                congestion = None
+            reconnecting = stream.get("outputReconnecting")
+            load = ObsLoadStats(
+                render=(count(stats, "renderSkippedFrames"), count(stats, "renderTotalFrames")),
+                encode=(count(stats, "outputSkippedFrames"), count(stats, "outputTotalFrames")),
+                stream=(count(stream, "outputSkippedFrames"), count(stream, "outputTotalFrames")),
+                congestion=congestion,
+                reconnecting=reconnecting is True,
+                duration_ms=count(stream, "outputDuration"),
+            )
+            fields = (*load.render, *load.encode, *load.stream, congestion, load.duration_ms)
+            return load if any(value is not None for value in fields) or type(reconnecting) is bool else None
+        finally:
+            if task is not None:
+                self._load_tasks.discard(task)
 
     async def capture_program_jpeg(
         self,

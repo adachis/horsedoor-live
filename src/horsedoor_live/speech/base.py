@@ -39,6 +39,11 @@ class SpeechEngine(ABC):
         if self._on_final is not None:
             self._on_final(utterance_id, text)
 
+    @property
+    def load_stats(self) -> tuple[float, float]:
+        """Return queued audio seconds and the last decode's real-time factor."""
+        return 0.0, 0.0
+
     @abstractmethod
     def start(self, device_id: str | None = None) -> None:
         """Start capturing and transcribing from the selected microphone."""
