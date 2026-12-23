@@ -910,3 +910,147 @@ def test_a_repeating_decode_is_dropped_and_every_call_carries_a_token_cap(tmp_pa
     assert [t for _, t in finals] == ["Push the point."]
     assert "Dropped a repeating decode" in caplog.text
     assert all(0 < c["max_new_tokens"] <= 220 for c in fake_model.calls)
+
+
+def test_live_captions_recover_after_slow_first_interim_gives_high_rtf(tmp_path):
+    """A busy GPU decode on a short opening utterance gives rtf > 1, which must not freeze recovery."""
+    now = [100.0]
+    decodes: list[tuple[float, int]] = []
+
+    class RecoveringModel:
+        def transcribe_text(self, audio, *, beam_size, hotwords, max_new_tokens=0):
+            t = now[0] - 100.0
+            decodes.append((t, beam_size))
+            now[0] += 2.5 if t < 2.0 else 0.15
+            return "words"
+
+        def unload(self):
+            pass
+
+    engine = WhisperEngine(
+        mic_capture=MicCapture(stream_factory=lambda **kw: FakeAudioStream(**kw), device_lister=lambda: []),
+        asset_manager=_make_offline_assets(tmp_path, gpu=True),
+    )
+    engine._model, engine._active_device = RecoveringModel(), "cuda"
+    engine._open_uid = 1
+    engine._utterance_frames = []
+    engine._utterance_samples = 0
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(whisper_engine.time, "monotonic", lambda: now[0])
+        last = now[0]
+        while now[0] < 112.0:
+            now[0] += 0.1
+            engine._utterance_frames.append(np.full(1600, 0.2, dtype=np.float32))
+            engine._utterance_samples += 1600
+            last = engine._maybe_emit_interim(last)
+    assert len(decodes) >= 5
+    assert decodes[1][0] - (decodes[0][0] + 2.5) <= 4.1
+    assert engine._final_beam_size() == 5
+
+
+def test_live_captions_resume_immediately_after_queue_lag_drains(tmp_path):
+    """Skipping an interim for transient queue lag must not add another full 4 s wait once caught up."""
+    now = [100.0]
+    model = FakeWhisperModel(["caught up"])
+    engine = WhisperEngine(
+        mic_capture=MicCapture(stream_factory=lambda **kw: FakeAudioStream(**kw), device_lister=lambda: []),
+        asset_manager=_make_offline_assets(tmp_path, gpu=True),
+    )
+    engine._model, engine._active_device = model, "cuda"
+    engine._single_beam_s = 1.0  # 4.0 s interval
+    engine._open_uid = 1
+    engine._utterance_frames = [np.full(16000 * 5, 0.2, dtype=np.float32)]
+    engine._utterance_samples = 16000 * 5
+    for _ in range(16):  # 1.6 s > backpressure_lag_s (1.5 s)
+        engine._audio_queue.put_nowait(np.zeros(1600, dtype=np.float32))
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(whisper_engine.time, "monotonic", lambda: now[0])
+        last = 100.0
+        now[0] = 104.1
+        last = engine._maybe_emit_interim(last)
+        assert model.calls == []
+        engine._drain_queue()
+        now[0] = 104.2
+        engine._maybe_emit_interim(last)
+    assert len(model.calls) == 1
+
+
+def test_a_cpu_that_cannot_keep_up_still_skips_live_captions(tmp_path):
+    """Only GPU updates pace themselves, so a slow CPU keeps skipping until a final catches up."""
+    model = FakeWhisperModel(["slow"])
+    engine = WhisperEngine(
+        mic_capture=MicCapture(stream_factory=lambda **kw: FakeAudioStream(**kw), device_lister=lambda: []),
+        asset_manager=_make_offline_assets(tmp_path, gpu=False),
+        cpu_interim_interval_s=0.0,
+    )
+    engine._model, engine._active_device, engine._last_rtf = model, "cpu", 1.5
+    engine._open_uid, engine._utterance_frames = 1, [np.full(16000, 0.2, dtype=np.float32)]
+    engine._maybe_emit_interim(0.0)
+    assert model.calls == []
+
+
+class _HeldModel:
+    """The first decode waits for `release`, the way a decode does while a game holds the GPU."""
+
+    def __init__(self) -> None:
+        self.decoding, self.release = threading.Event(), threading.Event()
+
+    def transcribe_text(self, audio, *, beam_size, hotwords, max_new_tokens=0):
+        self.decoding.set()
+        assert self.release.wait(10.0)
+        return "words"
+
+    def unload(self) -> None:
+        pass
+
+
+def _stop_during_a_slow_decode(tmp_path):
+    streams: list[FakeAudioStream] = []
+    model = _HeldModel()
+    engine = WhisperEngine(
+        mic_capture=MicCapture(
+            stream_factory=lambda **kw: streams.append(FakeAudioStream(**kw)) or streams[-1], device_lister=lambda: []
+        ),
+        asset_manager=_make_offline_assets(tmp_path, gpu=True),
+        model_loader=lambda *_args: model,
+        vad_factory=lambda: LevelVad(0.05),
+        gpu_interim_interval_s=0.0,
+    )
+    engine.start(None)
+    old_worker = engine._worker_thread
+    streams[0].push(np.full(1600, 0.2, dtype=np.float32))
+    assert model.decoding.wait(3.0)
+    engine.stop()  # Gives up waiting after 1.5 s, with the decode still running.
+    assert old_worker.is_alive()
+    return engine, model, streams, old_worker
+
+
+def test_a_restart_during_a_slow_decode_never_leaves_two_workers(tmp_path):
+    """The relay can drop and come back while one decode is still running."""
+    engine, model, streams, old_worker = _stop_during_a_slow_decode(tmp_path)
+    restart = threading.Thread(target=engine.start, args=(None,))
+    restart.start()
+    time.sleep(0.2)
+    model.release.set()
+    restart.join(5.0)
+    try:
+        assert _wait_until(lambda: not old_worker.is_alive())
+        assert engine.is_running
+        assert len(streams) == 2 and streams[-1].started
+    finally:
+        engine.stop()
+
+
+def test_a_stream_that_ends_while_a_restart_waits_leaves_the_mic_closed(tmp_path):
+    engine, model, streams, old_worker = _stop_during_a_slow_decode(tmp_path)
+    restart = threading.Thread(target=engine.start, args=(None,))
+    restart.start()
+    time.sleep(0.2)
+    engine.stop()
+    model.release.set()
+    restart.join(5.0)
+    assert not restart.is_alive()
+    assert _wait_until(lambda: not old_worker.is_alive())
+    assert not engine.is_running
+    assert len(streams) == 1 and streams[0].closed

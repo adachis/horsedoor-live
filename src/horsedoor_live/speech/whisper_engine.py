@@ -82,6 +82,8 @@ BUSY_GPU_DECODE_S = 0.4
 # Rest this many times as long as the last decode took, so live updates use at most a fifth of the GPU.
 LIVE_UPDATE_REST_RATIO = 4.0
 MAX_LIVE_UPDATE_REST_S = 4.0
+# Decodes have a token limit, so even one on a crowded GPU ends well inside this.
+LINGERING_WORKER_TIMEOUT_S = 30.0
 
 
 def max_new_tokens_for(duration_s: float) -> int:
@@ -301,6 +303,8 @@ class WhisperEngine(SpeechEngine):
         self._mic_lock = threading.RLock()
         self._run_token: object | None = None
         self._worker_thread: threading.Thread | None = None
+        # A worker that was still decoding when stop() gave up waiting for it.
+        self._lingering_worker: threading.Thread | None = None
         self._audio_queue: queue.Queue[np.ndarray] = queue.Queue(maxsize=self._max_queue_chunks)
 
         self._model: WhisperModelProtocol | None = None
@@ -436,6 +440,19 @@ class WhisperEngine(SpeechEngine):
             if self._captions_mode == "off":
                 logger.info("Captions set to Off; microphone remains closed")
                 return
+            run_token = object()
+            self._run_token = run_token
+            lingering = self._lingering_worker
+
+        if lingering is not None and lingering is not threading.current_thread():
+            # Clearing the stop event now would bring the old worker back to life beside the new one.
+            lingering.join(timeout=LINGERING_WORKER_TIMEOUT_S)
+
+        with self._state_lock:
+            if self._run_token is not run_token:
+                logger.info("Stream ended before captions restarted; microphone left closed")
+                return
+            self._lingering_worker = None
             self._stop_event.clear()
             self._backpressure_warned = False
             self._backpressure_active = False
@@ -446,8 +463,6 @@ class WhisperEngine(SpeechEngine):
             self._clear_utterance_buffers()
             self._drain_queue()
             self._audio_queue = queue.Queue(maxsize=self._max_queue_chunks)
-            run_token = object()
-            self._run_token = run_token
 
         model, active_device, active_key = self._load_model_with_fallback()
         vad = self._vad_factory()
@@ -523,13 +538,16 @@ class WhisperEngine(SpeechEngine):
                 self._final_emitted = True
             self._clear_utterance_buffers()
             self._worker_thread = None
+            if worker is not None and worker.is_alive() and worker is not threading.current_thread():
+                self._lingering_worker = worker
             self._active_device = None
             self._active_model_key = None
 
         if final_to_emit is not None:
             self.final(final_to_emit[0], final_to_emit[1])
 
-        if worker is None or not worker.is_alive():
+        # A worker that is still decoding holds the model and unloads it when it exits.
+        if not any(w is not None and w.is_alive() for w in (worker, self._lingering_worker)):
             self._unload_model()
 
     def _enqueue_chunk(self, chunk: np.ndarray) -> None:
@@ -652,10 +670,12 @@ class WhisperEngine(SpeechEngine):
             return last_interim_at
 
         queued_s = self._audio_queue.qsize() * 0.1
-        if queued_s > self._backpressure_lag_s or self._last_rtf > 1.0:
+        # GPU updates already rest after a slow decode, and only another decode can show the GPU is free.
+        too_slow = active_device != "cuda" and self._last_rtf > 1.0
+        if queued_s > self._backpressure_lag_s or too_slow:
             self._note_backpressure(f"lag={queued_s:.2f}s rtf={self._last_rtf:.2f}")
             self._interims_skipped += 1
-            return now
+            return last_interim_at
 
         with self._state_lock:
             if self._stop_event.is_set() or self._open_uid != uid or not self._utterance_frames:
