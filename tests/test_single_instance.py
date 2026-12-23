@@ -235,3 +235,296 @@ def test_duplicate_notice_fallback_does_not_wait_for_the_box(monkeypatch):
         assert time.monotonic() - start < 1
     finally:
         dismiss.set()
+
+
+def test_second_copy_under_restricted_non_admin_token_still_stops(tmp_path):
+    """A normal copy in the same session still sees a mutex held by an elevated copy."""
+    from horsedoor_live import single_instance
+
+    if not ctypes.WinDLL("shell32").IsUserAnAdmin():
+        pytest.skip("requires an elevated token to spawn a non-admin child")
+
+    from ctypes import wintypes
+
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    h_tok = wintypes.HANDLE()
+    advapi32.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+    advapi32.OpenProcessToken.restype = wintypes.BOOL
+    assert advapi32.OpenProcessToken(k32.GetCurrentProcess(), 0xF01FF, ctypes.byref(h_tok))
+
+    class SID_AND_ATTRIBUTES(ctypes.Structure):
+        _fields_ = [("Sid", ctypes.c_void_p), ("Attributes", wintypes.DWORD)]
+
+    sid = ctypes.c_void_p()
+    advapi32.ConvertStringSidToSidW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_void_p)]
+    advapi32.ConvertStringSidToSidW.restype = wintypes.BOOL
+    assert advapi32.ConvertStringSidToSidW("S-1-5-32-544", ctypes.byref(sid))
+
+    sids = (SID_AND_ATTRIBUTES * 1)(SID_AND_ATTRIBUTES(sid.value, 0))
+    h_restricted = wintypes.HANDLE()
+    advapi32.CreateRestrictedToken.argtypes = [
+        wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(SID_AND_ATTRIBUTES),
+        wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD, ctypes.c_void_p, ctypes.POINTER(wintypes.HANDLE),
+    ]
+    advapi32.CreateRestrictedToken.restype = wintypes.BOOL
+    assert advapi32.CreateRestrictedToken(h_tok, 1, 1, sids, 0, None, 0, None, ctypes.byref(h_restricted))
+
+    class STARTUPINFOW(ctypes.Structure):
+        _fields_ = [
+            ("cb", wintypes.DWORD), ("lpReserved", wintypes.LPWSTR), ("lpDesktop", wintypes.LPWSTR),
+            ("lpTitle", wintypes.LPWSTR), ("dwX", wintypes.DWORD), ("dwY", wintypes.DWORD),
+            ("dwXSize", wintypes.DWORD), ("dwYSize", wintypes.DWORD), ("dwXCountChars", wintypes.DWORD),
+            ("dwYCountChars", wintypes.DWORD), ("dwFillAttribute", wintypes.DWORD), ("dwFlags", wintypes.DWORD),
+            ("wShowWindow", wintypes.WORD), ("cbReserved2", wintypes.WORD), ("lpReserved2", ctypes.c_void_p),
+            ("hStdInput", wintypes.HANDLE), ("hStdOutput", wintypes.HANDLE), ("hStdError", wintypes.HANDLE),
+        ]
+
+    class PROCESS_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("hProcess", wintypes.HANDLE), ("hThread", wintypes.HANDLE),
+            ("dwProcessId", wintypes.DWORD), ("dwThreadId", wintypes.DWORD),
+        ]
+
+    advapi32.CreateProcessAsUserW.argtypes = [
+        wintypes.HANDLE, wintypes.LPCWSTR, wintypes.LPWSTR, ctypes.c_void_p, ctypes.c_void_p,
+        wintypes.BOOL, wintypes.DWORD, ctypes.c_void_p, wintypes.LPCWSTR,
+        ctypes.POINTER(STARTUPINFOW), ctypes.POINTER(PROCESS_INFORMATION),
+    ]
+    advapi32.CreateProcessAsUserW.restype = wintypes.BOOL
+    k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    k32.WaitForSingleObject.restype = wintypes.DWORD
+    k32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+    mutex_name = f"{single_instance.MUTEX_NAME}-{uuid4().hex}"
+    child_code = (
+        "import sys\n"
+        "from horsedoor_live import single_instance\n"
+        f"single_instance.MUTEX_NAME = {mutex_name!r}\n"
+        "single_instance._MUTEX_TIMEOUT_MS = 150\n"
+        "shown = []\n"
+        "single_instance._show_already_running = lambda: shown.append(True)\n"
+        "with single_instance.allow_startup() as ok:\n"
+        "    sys.exit(20 if ok else (21 if shown else 22))\n"
+    )
+
+    orig_name = single_instance.MUTEX_NAME
+    single_instance.MUTEX_NAME = mutex_name
+    try:
+        with single_instance.allow_startup() as admin_ok:
+            assert admin_ok
+            si = STARTUPINFOW(cb=ctypes.sizeof(STARTUPINFOW))
+            pi = PROCESS_INFORMATION()
+            cmd = ctypes.create_unicode_buffer(f'"{sys.executable}" -c "{child_code}"')
+            assert advapi32.CreateProcessAsUserW(
+                h_restricted, None, cmd, None, None, False, 0, None, None, ctypes.byref(si), ctypes.byref(pi)
+            )
+            try:
+                assert k32.WaitForSingleObject(pi.hProcess, 5000) == 0
+                ec = wintypes.DWORD()
+                k32.GetExitCodeProcess(pi.hProcess, ctypes.byref(ec))
+                assert ec.value == 21
+            finally:
+                k32.CloseHandle(pi.hThread)
+                k32.CloseHandle(pi.hProcess)
+    finally:
+        single_instance.MUTEX_NAME = orig_name
+        k32.CloseHandle(h_restricted)
+        k32.CloseHandle(h_tok)
+
+
+def test_synchronize_only_mutex_blocks_second_copy_and_hands_off_on_exit(tmp_path):
+    """If CreateMutexW gets ERROR_ACCESS_DENIED, OpenMutexW(SYNCHRONIZE) still coordinates copies."""
+    from ctypes import wintypes
+    from horsedoor_live import single_instance
+
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    class SECURITY_ATTRIBUTES(ctypes.Structure):
+        _fields_ = [
+            ("nLength", wintypes.DWORD),
+            ("lpSecurityDescriptor", ctypes.c_void_p),
+            ("bInheritHandle", wintypes.BOOL),
+        ]
+
+    advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.ULONG),
+    ]
+    advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype = wintypes.BOOL
+    k32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+    k32.CreateMutexW.restype = wintypes.HANDLE
+    k32.ReleaseMutex.argtypes = [wintypes.HANDLE]
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    k32.LocalFree.argtypes = [ctypes.c_void_p]
+
+    sd = ctypes.c_void_p()
+    assert advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        "D:(A;;0x100000;;;WD)", 1, ctypes.byref(sd), None
+    )
+    sa = SECURITY_ATTRIBUTES(ctypes.sizeof(SECURITY_ATTRIBUTES), sd.value, False)
+    mutex_name = f"{single_instance.MUTEX_NAME}-{uuid4().hex}"
+    owner_handle = k32.CreateMutexW(ctypes.byref(sa), True, mutex_name)
+    assert owner_handle
+    k32.LocalFree(sd)
+
+    child_script = tmp_path / "sync_child.py"
+    notice = tmp_path / "notice.txt"
+    child_script.write_text(
+        "import sys\n"
+        "from pathlib import Path\n"
+        "from horsedoor_live import single_instance\n"
+        f"single_instance.MUTEX_NAME = {mutex_name!r}\n"
+        "single_instance._MUTEX_TIMEOUT_MS = 150\n"
+        f"single_instance._show_already_running = lambda: Path({str(notice)!r}).write_text('shown', encoding='utf-8')\n"
+        "with single_instance.allow_startup() as ok:\n"
+        "    sys.exit(20 if ok else 21)\n",
+        encoding="utf-8",
+    )
+    try:
+        blocked = subprocess.run([sys.executable, str(child_script)], capture_output=True, text=True, timeout=5)
+        assert blocked.returncode == 21, blocked.stderr
+        assert notice.read_text(encoding="utf-8") == "shown"
+    finally:
+        k32.ReleaseMutex(owner_handle)
+        k32.CloseHandle(owner_handle)
+
+    allowed = subprocess.run([sys.executable, str(child_script)], capture_output=True, text=True, timeout=5)
+    assert allowed.returncode == 20, allowed.stderr
+
+
+def test_windowed_second_copy_exits_zero_and_touches_nothing(tmp_path):
+    """Under pythonw (stdout/stderr None), a second copy touches no files and exits 0 quickly."""
+    from pathlib import Path
+    from horsedoor_live import single_instance
+
+    pythonw = Path(sys.executable).with_name("pythonw.exe")
+    if not pythonw.exists():
+        pytest.skip("pythonw.exe not available")
+
+    mutex_name = f"{single_instance.MUTEX_NAME}-{uuid4().hex}"
+    appdata = tmp_path / "localappdata"
+    appdata.mkdir()
+    marker = tmp_path / "windowed_result.txt"
+    notice = tmp_path / "notice.txt"
+
+    script = tmp_path / "windowed_child.py"
+    script.write_text(
+        "import sys\n"
+        "from pathlib import Path\n"
+        "from horsedoor_live import main as hd_main, single_instance\n"
+        "assert sys.stdout is None and sys.stderr is None\n"
+        f"single_instance.MUTEX_NAME = {mutex_name!r}\n"
+        "single_instance._MUTEX_TIMEOUT_MS = 120\n"
+        f"single_instance._show_already_running = lambda: Path({str(notice)!r}).write_text('shown', encoding='utf-8')\n"
+        "rc = hd_main.main([])\n"
+        f"Path({str(marker)!r}).write_text(str(rc), encoding='utf-8')\n"
+        "sys.exit(rc)\n",
+        encoding="utf-8",
+    )
+
+    env = dict(os.environ, LOCALAPPDATA=str(appdata))
+    orig_name = single_instance.MUTEX_NAME
+    single_instance.MUTEX_NAME = mutex_name
+    try:
+        with single_instance.allow_startup() as owner_ok:
+            assert owner_ok
+            t0 = time.monotonic()
+            proc = subprocess.run([str(pythonw), str(script)], env=env, timeout=5)
+            elapsed = time.monotonic() - t0
+            assert proc.returncode == 0
+            assert elapsed < 2.0
+            assert marker.read_text(encoding="utf-8") == "0"
+            assert notice.read_text(encoding="utf-8") == "shown"
+            assert list(appdata.iterdir()) == []
+    finally:
+        single_instance.MUTEX_NAME = orig_name
+
+
+def test_simultaneous_launches_allow_exactly_one_copy(launch):
+    """Two copies launched at the exact same moment (e.g. Task Scheduler + sign-in) allow one."""
+    with launch("copy_a", "hold") as (a, folder_a), launch("copy_b", "hold") as (b, folder_b):
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            if (folder_a / "running").exists() and (folder_b / "message").exists():
+                break
+            if (folder_b / "running").exists() and (folder_a / "message").exists():
+                break
+            time.sleep(0.02)
+
+        if (folder_a / "running").exists():
+            winner_proc, winner_dir, loser_proc, loser_dir = a, folder_a, b, folder_b
+        else:
+            winner_proc, winner_dir, loser_proc, loser_dir = b, folder_b, a, folder_a
+
+        assert (winner_dir / "running").exists()
+        assert loser_proc.wait(timeout=5) == 0
+        assert {p.name for p in loser_dir.iterdir()} == {"message", "returned"}
+        finish_run(winner_proc)
+        assert winner_proc.wait(timeout=5) == 0
+
+
+def test_quit_and_reopen_immediately_starts_new_copy(launch):
+    """Quitting the owner lets a copy launched at the same moment acquire the mutex and run."""
+    with launch("owner", "hold") as (owner, folder):
+        wait_for_marker(owner, folder, "running")
+        with launch("reopened", "waiter") as (reopened, other):
+            wait_for_marker(reopened, other, "waiting")
+            finish_run(owner)
+            assert owner.wait(timeout=5) == 0
+            assert reopened.wait(timeout=5) == 0
+            assert (other / "running").exists()
+            assert not (other / "message").exists()
+
+
+def test_hung_copy_blocks_second_copy_within_limits_and_releases_when_killed(launch):
+    """A hung copy keeps a second copy from running within the timeout, then killing it unblocks."""
+    with launch("hung", "hold") as (hung, folder):
+        wait_for_marker(hung, folder, "running")
+        with launch("second") as (second, other):
+            assert second.wait(timeout=10) == 0
+            assert (other / "message").exists()
+            assert not (other / "running").exists()
+        hung.kill()
+        hung.wait(timeout=5)
+        with launch("recovered") as (recovered, rec_dir):
+            assert recovered.wait(timeout=5) == 0
+            assert (rec_dir / "running").exists()
+            assert not (rec_dir / "message").exists()
+
+
+def test_first_run_install_from_unzipped_bundle_with_and_without_041_running(tmp_path):
+    """First-run install works alone and while an older copy (0.4.1, no mutex) is running."""
+    from horsedoor_live import updater
+
+    for scenario in ("alone", "with_041"):
+        root = tmp_path / scenario
+        unzip_dir = root / "Downloads" / "HorseDoorLive"
+        (unzip_dir / "_internal" / "launcher").mkdir(parents=True)
+        (unzip_dir / "HorseDoorLive.exe").write_bytes(b"new-app")
+        (unzip_dir / "_internal" / "launcher" / "HorseDoorLive.exe").write_bytes(b"new-launcher")
+
+        base_dir = root / "local"
+        if scenario == "with_041":
+            old_current = base_dir / "app" / "current"
+            old_current.mkdir(parents=True)
+            (old_current / "HorseDoorLive.exe").write_bytes(b"0.4.1-running")
+            old_ver = base_dir / "app" / "0.4.1"
+            old_ver.mkdir(parents=True)
+            (old_ver / "HorseDoorLive.exe").write_bytes(b"0.4.1")
+            (old_ver / updater.VERIFIED_MARKER).write_text("ok\n", encoding="utf-8")
+
+        installed = updater.install_self_from_bundle(
+            unzip_dir,
+            "0.4.2",
+            base_dir=base_dir,
+            start_with_windows=False,
+            start_menu_dir=root / "StartMenu",
+            startup_dir=root / "Startup",
+            shortcut_creator=lambda sc, tgt, _wd, _desc: (sc.parent.mkdir(parents=True, exist_ok=True), sc.write_text(str(tgt)), sc)[2],
+        )
+        assert installed.exists()
+        assert (base_dir / "HorseDoorLive.exe").read_bytes() == b"new-launcher"
+        if scenario == "with_041":
+            assert (base_dir / "app" / "current" / "HorseDoorLive.exe").read_bytes() == b"0.4.1-running"

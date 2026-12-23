@@ -342,6 +342,44 @@ def test_rapid_toggle_and_stop_during_slow_sample(tmp_path, monkeypatch):
         assert '"cpu":99' not in path.read_text()
 
 
+def test_close_flushes_episode_while_sampler_is_busy(tmp_path, monkeypatch):
+    monkeypatch.setattr(overload, "EPISODE_SAMPLE_SECONDS", 0.01)
+    entered, release, closed = threading.Event(), threading.Event(), threading.Event()
+    first = True
+
+    def sample():
+        nonlocal first
+        if first:
+            first = False
+            return overload.LoadSample(render_skip_pct=20)
+        entered.set()
+        assert release.wait(3)
+        return overload.LoadSample()
+
+    monitor = overload.OverloadMonitor(tmp_path, sampler_factory=lambda: _Sampler(sample))
+
+    def close():
+        monitor.close()
+        closed.set()
+
+    monitor.start()
+    closer = threading.Thread(target=close)
+    try:
+        assert entered.wait(2)
+        path, = tmp_path.glob("*.jsonl")
+        assert '"kind":"episode_start"' in path.read_text()
+        closer.start()
+        assert not closed.wait(0.1)
+        release.set()
+        assert closed.wait(2)
+        assert '"kind":"episode_end"' in path.read_text()
+    finally:
+        release.set()
+        monitor.close()
+        if closer.ident is not None:
+            closer.join(2)
+
+
 @pytest.mark.parametrize("error_at", ["folder", "write", "sample"])
 def test_five_failures_warn_and_wait_for_next_live(tmp_path, monkeypatch, caplog, error_at):
     monkeypatch.setattr(overload, "SAMPLE_SECONDS", 0.01)

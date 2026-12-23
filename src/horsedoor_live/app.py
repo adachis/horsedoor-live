@@ -734,7 +734,6 @@ class HorseDoorApp:
     def shutdown(self) -> None:
         """Cleanly close mic, networking loops, and tray icon."""
         self._stop_requested.set()
-        self._overload.close()
         try:
             self._engine.stop()
         except Exception:
@@ -749,6 +748,7 @@ class HorseDoorApp:
                     task.cancel()
 
             loop.call_soon_threadsafe(_cancel_all)
+        self._overload.close()
 
     def run(self) -> int:
         """Handle first-run install/pairing, start background loops, and enter tray loop."""

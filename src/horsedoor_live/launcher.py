@@ -14,7 +14,9 @@ from .priority import normal_priority_creationflags, raise_to_normal_priority
 from .updater import select_launch_version, stage_current_version
 
 AFTER_PID_ARG = "--after-pid"
-AFTER_PID_TIMEOUT_SECONDS = 60.0
+# An old copy that is still closing holds the single-copy guard, so starting too early would leave
+# nothing running.  The limit still lets a new copy start if the old one is stuck after letting go.
+AFTER_PID_TIMEOUT_SECONDS = 300.0
 
 _DETACHED_PROCESS = 0x00000008
 _CREATE_NEW_PROCESS_GROUP = 0x00000200

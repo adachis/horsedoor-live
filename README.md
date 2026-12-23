@@ -74,6 +74,8 @@ If another PC takes over the relay connection while this PC is idle, the tray sh
 
 Right-click the tray icon to copy the captions overlay URL for OBS, open Settings, check for updates, open the log folder, or quit.
 
+Run `HorseDoorLive.exe --load-probe 15` from a terminal to sample local load for 15 seconds.  When started without a console or redirected output, diagnostic commands write to `%LOCALAPPDATA%\HorseDoorLive\logs\diagnostics-*.log`.
+
 ## Development
 
 ```powershell

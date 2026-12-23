@@ -35,6 +35,7 @@ CLEAR_SECONDS = 20
 SAMPLE_SECONDS = 5
 EPISODE_SAMPLE_SECONDS = 2
 HISTORY_SECONDS = 60
+CLOSE_TIMEOUT_SECONDS = 3.0
 MAX_FAILURES = 5
 MAX_FILES = 20
 MAX_TOTAL_BYTES = 50 << 20
@@ -897,6 +898,10 @@ class OverloadMonitor:
         with self._lock:
             self._closed = True
             self._cancel()
+            thread = None if self._retiring else self._thread
+        if thread is not None and thread is not threading.current_thread():
+            # Give the recorder time to finish the episode before the process exits.
+            thread.join(CLOSE_TIMEOUT_SECONDS)
 
     def _cancel(self) -> None:
         if self._requested is not None:

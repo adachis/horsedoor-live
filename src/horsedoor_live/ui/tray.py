@@ -77,6 +77,7 @@ class TrayController:
         self._speech_status: str | None = None
         self._icons = {state: create_tray_icon(state) for state in TrayState}
         self._icon: pystray.Icon | None = None
+        self._stopped = False
 
     def _current_title(self) -> str:
         with self._lock:
@@ -208,16 +209,21 @@ class TrayController:
 
     def run(self) -> None:
         """Create and run the tray icon loop on the calling thread."""
-        self._icon = pystray.Icon(
-            name=APP_DISPLAY_NAME,
-            icon=self._icons[self._tray_state],
-            title=self._current_title(),
-            menu=self._build_menu(),
-        )
+        with self._lock:
+            if self._stopped:
+                return
+            self._icon = pystray.Icon(
+                name=APP_DISPLAY_NAME,
+                icon=self._icons[self._tray_state],
+                title=self._current_title(),
+                menu=self._build_menu(),
+            )
         self._icon.run()
 
     def stop(self) -> None:
         """Stop the tray icon loop."""
-        icon = self._icon
+        with self._lock:
+            self._stopped = True
+            icon = self._icon
         if icon is not None:
             icon.stop()

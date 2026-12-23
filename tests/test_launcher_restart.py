@@ -229,3 +229,18 @@ def test_detached_launcher_starts_after_the_parent_exits(tmp_path):
         time.sleep(0.2)
     assert marker.exists(), "the detached launcher never ran"
     assert marker.read_text(encoding="utf-8") == f"{parent_pid} True []"
+
+
+def test_launcher_gives_a_slow_exit_minutes_but_never_waits_forever(tmp_path, monkeypatch):
+    """An old copy still closing holds the single-copy guard, so starting early would leave nothing running."""
+    timeouts = []
+    monkeypatch.setattr(
+        launcher, "wait_for_process_exit",
+        lambda pid, timeout=launcher.AFTER_PID_TIMEOUT_SECONDS: timeouts.append(timeout) or False,
+    )
+    _make_version(tmp_path, "0.4.2")
+    started = []
+    launcher.main(["--after-pid", "42"], base_dir=tmp_path, wait_for_exit=launcher.wait_for_process_exit,
+                  popen=lambda cmd, **_kwargs: started.append(cmd))
+    assert 300 <= timeouts[0] <= 600
+    assert len(started) == 1

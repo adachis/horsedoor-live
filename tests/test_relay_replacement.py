@@ -201,3 +201,268 @@ async def test_replacement_is_recognized_from_both_close_paths(relay, monkeypatc
         await relay.current.close(4000, "replaced")
         await eventually(lambda: gate.snapshot().status_text == YIELD_STATUS, timeout=0.5)
         assert len(relay.arrivals) == 1
+
+
+
+
+
+@pytest.mark.asyncio
+async def test_yielding_status_with_obs_disconnect_reconnect_and_relay_restart(relay):
+    """Status text, tray color, relay restart while yielding, and update checks stay consistent."""
+    from horsedoor_live.updater import Updater
+
+    port = int(relay.url.rsplit(":", 1)[1])
+    gate = LiveGate()
+    gate.update_obs(connected=True, streaming=False)
+    client = RelayClient(
+        gate,
+        get_url=lambda: f"ws://127.0.0.1:{port}/idle",
+        get_token=lambda: "tok",
+        backoff_min=0.1,
+        backoff_max=0.5,
+    )
+    gate.set_callbacks(on_state_change=client.notify_gate_change)
+    task = asyncio.create_task(client.run())
+    try:
+        await eventually(lambda: gate.snapshot().relay_connected)
+        assert gate.snapshot().tray_state is TrayState.NOT_LIVE
+        assert gate.snapshot().status_text == "Not live"
+
+        # Another PC replaces it -> yielding status and gray icon.
+        await relay.current.close(4000, "replaced")
+        await eventually(lambda: gate.snapshot().status_text == YIELD_STATUS)
+        assert gate.snapshot().tray_state is TrayState.NOT_LIVE
+        assert not gate.is_live
+
+        # Update checks are allowed while yielding (not live).
+        updater = Updater(gate=gate, current_version="0.4.1", release_api_url="http://127.0.0.1:1/unused")
+        assert not gate.is_live
+        assert updater._gate.is_live is False
+
+        # OBS disconnects and reconnects while yielding: stays gray/yielding, does not wake relay.
+        gate.update_obs(connected=False, streaming=False, error="OBS unreachable")
+        assert gate.snapshot().status_text == YIELD_STATUS
+        assert gate.snapshot().tray_state is TrayState.NOT_LIVE
+        gate.update_obs(connected=True, streaming=False, clear_error=True)
+        assert gate.snapshot().status_text == YIELD_STATUS
+        assert len(relay.arrivals) == 1
+
+        # Saving settings while OBS is disconnected wakes and shows OBS error once reconnected.
+        gate.update_obs(connected=False, streaming=False, error="OBS unreachable")
+        client.request_reconnect()
+        await eventually(lambda: len(relay.arrivals) == 2 and gate.snapshot().relay_connected)
+        assert gate.snapshot().tray_state is TrayState.ERROR
+        assert gate.snapshot().status_text == "Not live (OBS unreachable)"
+
+        gate.update_obs(connected=True, streaming=False, clear_error=True)
+        assert gate.snapshot().tray_state is TrayState.NOT_LIVE
+        assert gate.snapshot().status_text == "Not live"
+    finally:
+        client.stop()
+        await asyncio.wait_for(task, 2)
+
+
+@pytest.mark.asyncio
+async def test_privacy_gate_closes_mic_and_refuses_snaps_on_replacement(relay):
+    """Replacement closes the gate immediately: mic closes and screenshots refuse requests."""
+    from horsedoor_live.screenshot_worker import ScreenshotWorker
+
+    gate = LiveGate()
+    mic_events = []
+    gate.set_callbacks(
+        on_enter_live=lambda: mic_events.append("open"),
+        on_exit_live=lambda: mic_events.append("close"),
+    )
+    gate.update_obs(connected=True, streaming=True)
+    client = RelayClient(
+        gate,
+        get_url=lambda: f"{relay.url}/stream",
+        get_token=lambda: "tok",
+        backoff_min=0.2,
+    )
+    gate.set_callbacks(on_state_change=client.notify_gate_change)
+
+    obs_calls = 0
+    not_live_reqs = []
+
+    async def fake_capture():
+        nonlocal obs_calls
+        obs_calls += 1
+        return "AQID", b"\x01\x02\x03"
+
+    worker = ScreenshotWorker(
+        gate=gate,
+        capture_jpeg=fake_capture,
+        send_frame=client.send_frame,
+        send_not_live=lambda req: (not_live_reqs.append(req), asyncio.sleep(0))[1] or True,
+    )
+    task = asyncio.create_task(client.run())
+    try:
+        await eventually(lambda: gate.is_live)
+        assert mic_events == ["open"]
+        await relay.current.close(4000, "replaced")
+        await eventually(lambda: not gate.is_live)
+        assert mic_events == ["open", "close"]
+        assert not gate.stream_live
+        assert await worker.handle_snap("after-4000") is False
+        assert obs_calls == 0
+        assert not_live_reqs == ["after-4000"]
+    finally:
+        client.stop()
+        await asyncio.wait_for(task, 2)
+
+
+@pytest.mark.asyncio
+async def test_obs_restart_midstream_and_relay_restart_while_yielding():
+    """OBS restart mid-stream recovers captions, and relay restart while yielding stays yielding until woken."""
+    import socket as _socket
+
+    probe = _socket.socket()
+    probe.bind(("127.0.0.1", 0))
+    port = probe.getsockname()[1]
+    probe.close()
+
+    server = NewestWinsRelay()
+    srv1 = await websockets.serve(server.handle, "127.0.0.1", port)
+    gate = LiveGate()
+    gate.update_obs(connected=True, streaming=True)
+    client = RelayClient(
+        gate,
+        get_url=lambda: f"ws://127.0.0.1:{port}/client",
+        get_token=lambda: "tok",
+        backoff_min=0.1,
+    )
+    gate.set_callbacks(on_state_change=client.notify_gate_change)
+    task = asyncio.create_task(client.run())
+    try:
+        await eventually(lambda: gate.is_live)
+        # OBS restarts mid-stream while another PC briefly connects and replaces it.
+        gate.update_obs(connected=False, streaming=False, error="OBS unreachable")
+        assert not gate.is_live
+        await server.current.close(4000, "replaced")
+        await eventually(lambda: gate.snapshot().status_text == YIELD_STATUS)
+
+        # Relay restarts while this PC yields; yielding PC stays idle and does not reconnect yet.
+        srv1.close()
+        await srv1.wait_closed()
+        srv2 = await websockets.serve(server.handle, "127.0.0.1", port)
+        try:
+            await asyncio.sleep(0.25)
+            assert len(server.arrivals) == 1
+            assert gate.snapshot().status_text == YIELD_STATUS
+
+            # OBS comes back streaming -> wakes immediately and goes live on the restarted relay.
+            gate.update_obs(connected=True, streaming=True, clear_error=True)
+            await eventually(lambda: len(server.arrivals) == 2 and gate.is_live, timeout=1.0)
+            assert gate.snapshot().tray_state is TrayState.LIVE
+            assert gate.snapshot().status_text == "Live: captions on"
+        finally:
+            srv2.close()
+            await srv2.wait_closed()
+    finally:
+        client.stop()
+        await asyncio.wait_for(task, 2)
+
+
+@pytest.mark.asyncio
+async def test_threaded_wakeup_interleaving_across_replacement_never_misses(relay):
+    """Waking from another thread right as the relay closes with 4000 never misses a wakeup."""
+    for idx in range(8):
+        gate = LiveGate()
+        gate.update_obs(connected=True, streaming=False)
+        client = RelayClient(
+            gate,
+            get_url=lambda i=idx: f"{relay.url}/race-{i}",
+            get_token=lambda: "tok",
+            backoff_min=0.05,
+        )
+        gate.set_callbacks(on_state_change=client.notify_gate_change)
+        task = asyncio.create_task(client.run())
+        try:
+            await eventually(lambda: gate.snapshot().relay_connected)
+            trigger = (lambda: gate.update_obs(streaming=True)) if idx % 2 == 0 else (lambda: gate.set_manual(True))
+            t = threading.Thread(target=trigger)
+            await relay.current.close(4000, "replaced")
+            t.start()
+            await eventually(lambda: gate.is_live, timeout=1.5)
+            t.join(timeout=1)
+        finally:
+            client.stop()
+            await asyncio.wait_for(task, 2)
+
+
+def test_tray_stop_before_run_prevents_blocking():
+    """Calling TrayController.stop() before run() returns immediately without starting pystray."""
+    from horsedoor_live.ui.tray import TrayController
+
+    tray = TrayController(
+        on_open_settings=lambda: None,
+        on_check_updates=lambda: None,
+        on_quit=lambda: None,
+    )
+    tray.stop()
+    tray.run()
+
+
+@pytest.mark.asyncio
+async def test_relay_outage_retries_soon_only_while_captions_are_needed(monkeypatch):
+    """A relay restart mid-stream must not leave captions off for the full idle delay."""
+    monkeypatch.setattr(relay_client, "_LIVE_RETRY_SECONDS", 0.3, raising=False)
+    attempts = []
+
+    def refuse(*_args, **_kwargs):
+        attempts.append(asyncio.get_running_loop().time())
+        raise ConnectionRefusedError
+
+    monkeypatch.setattr(relay_client.websockets, "connect", refuse)
+    gate = LiveGate()
+    client = RelayClient(gate, get_token=lambda: "local-test-token", backoff_min=0.2, backoff_max=30.0)
+    gate.set_callbacks(on_state_change=client.notify_gate_change)
+    task = asyncio.create_task(client.run())
+    try:
+        await eventually(lambda: len(attempts) == 4)  # The idle delay has now grown to 1.6 s.
+        idle_gap = attempts[3] - attempts[2]
+        started = asyncio.get_running_loop().time()
+        await asyncio.to_thread(gate.update_obs, connected=True, streaming=True)
+        await eventually(lambda: len(attempts) >= 8, timeout=4)
+        assert idle_gap >= 0.75
+        assert attempts[4] - started < 1.3
+        assert max(b - a for a, b in zip(attempts[4:], attempts[5:])) < 0.6
+    finally:
+        client.stop()
+        await asyncio.wait_for(task, 2)
+
+
+@pytest.mark.asyncio
+async def test_settings_saved_during_a_handshake_are_used():
+    """A new relay address saved while the app is still connecting must not be ignored."""
+    held, release, paths = asyncio.Event(), asyncio.Event(), []
+
+    async def slow_handshake(_connection, request):
+        paths.append(request.path)
+        if request.path == "/old":
+            held.set()
+            await release.wait()
+
+    async def handler(connection):
+        await connection.send('{"type": "hello", "twitch_live": true}')
+        await connection.wait_closed()
+
+    address = "old"
+    async with websockets.serve(handler, "127.0.0.1", 0, process_request=slow_handshake) as server:
+        port = server.sockets[0].getsockname()[1]
+        gate = LiveGate()
+        client = RelayClient(
+            gate, get_url=lambda: f"ws://127.0.0.1:{port}/{address}", get_token=lambda: "local-test-token",
+        )
+        task = asyncio.create_task(client.run())
+        try:
+            await asyncio.wait_for(held.wait(), 2)
+            address = "new"
+            client.request_reconnect()
+            await asyncio.sleep(0.05)
+            release.set()
+            await eventually(lambda: paths == ["/old", "/new"] and gate.snapshot().twitch_live, timeout=2)
+        finally:
+            client.stop()
+            await asyncio.wait_for(task, 2)

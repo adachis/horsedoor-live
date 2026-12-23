@@ -25,6 +25,7 @@ logger = logging.getLogger("horsedoor_live.relay")
 
 _REPLACED_CLOSE_CODE = 4000
 _BACKOFF_RESET_SECONDS = 60.0
+_LIVE_RETRY_SECONDS = 5.0
 
 
 class RelayClient:
@@ -128,6 +129,26 @@ class RelayClient:
             self._gate.update_relay(yielding=False)
         if not self._stop_event.is_set():
             logger.info("Resuming relay connection after yielding")
+
+    async def _wait_to_retry(self, delay: float, *, sooner_when_live: bool) -> bool:
+        """Wait before reconnecting.  Returns True when something asked to reconnect now."""
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        while True:
+            limit = delay
+            if sooner_when_live:
+                snapshot = self._gate.snapshot()
+                if snapshot.obs_streaming or snapshot.manual:
+                    limit = min(delay, _LIVE_RETRY_SECONDS)
+            remaining = limit - (loop.time() - started)
+            if remaining <= 0:
+                return False
+            try:
+                # Look again every second, because a stream can start during a long wait.
+                await asyncio.wait_for(self._reconnect_event.wait(), timeout=min(remaining, 1.0))
+                return True
+            except asyncio.TimeoutError:
+                pass
 
     async def send_json(self, payload: dict[str, Any]) -> bool:
         ws = self._ws
@@ -253,9 +274,14 @@ class RelayClient:
             heartbeat_task: asyncio.Task[None] | None = None
             connected_at: float | None = None
             replaced = False
+            rejected = False
 
             try:
                 async with websockets.connect(url, additional_headers=headers, ping_interval=None) as ws:
+                    if self._reconnect_event.is_set():
+                        # Settings were saved, or the app is quitting, while this was connecting.
+                        delay = self._backoff_min
+                        continue
                     connected_at = self._loop.time()
                     self._ws = ws
                     logger.info("Relay connected")
@@ -273,6 +299,7 @@ class RelayClient:
             except InvalidStatus as exc:
                 status_code = getattr(exc.response, "status_code", None)
                 if status_code == 401:
+                    rejected = True
                     logger.warning("Relay rejected token with HTTP 401")
                     self._gate.update_relay(connected=False, twitch_live=False, error="Invalid relay token")
                 else:
@@ -313,10 +340,10 @@ class RelayClient:
                 snapshot = self._gate.snapshot()
                 if not (snapshot.obs_streaming or snapshot.manual):
                     await self._wait_while_replaced()
+                    delay = self._backoff_min
                     continue
 
-            try:
-                await asyncio.wait_for(self._reconnect_event.wait(), timeout=delay)
+            if await self._wait_to_retry(delay, sooner_when_live=not (replaced or rejected)):
                 delay = self._backoff_min
-            except asyncio.TimeoutError:
+            else:
                 delay = min(self._backoff_max, delay * 2)
