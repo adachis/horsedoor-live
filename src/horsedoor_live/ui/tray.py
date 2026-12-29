@@ -92,7 +92,7 @@ class TrayController:
             pystray.MenuItem(lambda _item: self._get_status_label(), None, enabled=False),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem(
-                "Captions on now (not streaming)",
+                "Keep captions on when PRISM is closed",
                 self._handle_toggle_manual,
                 checked=lambda _item: self._get_manual(),
                 visible=self._on_toggle_manual is not None,

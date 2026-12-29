@@ -1,12 +1,15 @@
 """Strict live-gate state machine and privacy enforcement.
 
-"Live" requires BOTH OBS reporting active streaming AND the relay confirming
-that Twitch is live.  Anything else closes the microphone immediately and
-refuses screenshot requests.
+Captions follow PRISM: while it is open and the relay is connected, the microphone
+is open.  They don't wait for OBS or Twitch, because either one can be unreachable
+in the middle of a stream.
 
-The one exception is manual captions: the streamer can turn captions on from
-the tray while not streaming.  That opens the microphone only (never
-screenshots), lasts until it is turned off or the app quits, and is never saved.
+Screenshots are stricter.  They need a real stream: BOTH OBS reporting active
+streaming AND the relay confirming that Twitch is live.  A real stream also turns
+captions on by itself, for anyone who streams without PRISM.
+
+The streamer can also turn captions on by hand from the tray.  That opens the
+microphone only, lasts until it is turned off or the app quits, and is never saved.
 """
 
 from __future__ import annotations
@@ -17,6 +20,8 @@ import time
 from dataclasses import dataclass
 from enum import Enum
 from typing import Callable
+
+from .constants import CLOSING_WORDS_SECONDS
 
 logger = logging.getLogger("horsedoor_live.gate")
 
@@ -40,9 +45,15 @@ class GateSnapshot:
     is_live: bool
     stream_live: bool
     manual: bool
+    app_open: bool
     tray_state: TrayState
     status_text: str
     error_reason: str | None
+
+    @property
+    def wants_relay(self) -> bool:
+        """True while something on this PC needs the relay connection."""
+        return self.obs_streaming or self.manual or self.app_open
 
 
 class LiveGate:
@@ -63,6 +74,10 @@ class LiveGate:
         self._relay_yielding = False
         self._twitch_live = False
         self._manual = False
+        self._app_open = False
+        self._closed = False
+        self._stream_began_at: float | None = None
+        self._stream_ended_at: float | None = None
         self._was_live = False
         self._last_live_exit_monotonic: float | None = None
         self._on_enter_live = on_enter_live
@@ -107,6 +122,49 @@ class LiveGate:
             logger.info("Manual captions %s", "on" if self._manual else "off")
             return self._apply_transition_locked()
 
+    def set_app_open(self, is_open: bool) -> GateSnapshot:
+        """Captions follow PRISM: on while it is open (microphone only, never screenshots)."""
+        with self._lock:
+            self._app_open = bool(is_open)
+            return self._apply_transition_locked()
+
+    def on_stream(self, began_at: float, quiet_opening: float = 0.0) -> bool | None:
+        """Whether words that began to be spoken then were on stream.  None when PRISM can't say.
+
+        Words are transcribed after they're spoken, so ones begun before the stream stay off it, and
+        closing words get a moment to arrive.  A quiet opening is sound just before them that may
+        already have been speech.
+        """
+        with self._lock:
+            if not self._obs_connected:
+                return None
+            if self._stream_began_at is None or began_at - quiet_opening < self._stream_began_at:
+                return False
+            if self._stream_ended_at is None:
+                return True
+            return (
+                began_at < self._stream_ended_at
+                and time.monotonic() - self._stream_ended_at < CLOSING_WORDS_SECONDS
+            )
+
+    def exclusive(self) -> threading.RLock:
+        """Hold off every change that starts or stops captions, as in `with gate.exclusive():`."""
+        return self._lock
+
+    def run_if_live(self, action: Callable[[], None]) -> bool:
+        """Run something that opens the microphone, unless captions have turned off in the meantime."""
+        with self._lock:
+            if not self._compute_is_live_locked():
+                return False
+            action()
+            return True
+
+    def close(self) -> None:
+        """Turn everything off for good, because the app is quitting."""
+        with self._lock:
+            self._closed = True
+            self._apply_transition_locked()
+
     @property
     def obs_streaming(self) -> bool:
         with self._lock:
@@ -128,15 +186,25 @@ class LiveGate:
         streaming: bool | None = None,
         error: str | None = None,
         clear_error: bool = False,
+        streaming_for: float = 0.0,
     ) -> GateSnapshot:
-        """Update OBS connection/streaming state and apply any live-gate transition."""
+        """Update OBS connection/streaming state and apply any live-gate transition.
+
+        `streaming_for` is how many seconds a stream found already running has been on.
+        """
         with self._lock:
+            was_streaming = self._obs_connected and self._obs_streaming
             if connected is not None:
                 self._obs_connected = connected
                 if not connected:
                     self._obs_streaming = False
             if streaming is not None:
                 self._obs_streaming = bool(streaming) and self._obs_connected
+            is_streaming = self._obs_connected and self._obs_streaming
+            if is_streaming and not was_streaming:
+                self._stream_began_at, self._stream_ended_at = time.monotonic() - streaming_for, None
+            elif was_streaming and not is_streaming:
+                self._stream_ended_at = time.monotonic()
             if clear_error:
                 self._obs_error = None
             elif error is not None:
@@ -169,11 +237,14 @@ class LiveGate:
             return self._apply_transition_locked()
 
     def _compute_is_live_locked(self) -> bool:
-        return self._compute_stream_live_locked() or (self._manual and self._relay_connected)
+        return self._compute_stream_live_locked() or (
+            not self._closed and self._relay_connected and (self._manual or self._app_open)
+        )
 
     def _compute_stream_live_locked(self) -> bool:
         return (
-            self._obs_connected
+            not self._closed
+            and self._obs_connected
             and self._obs_streaming
             and self._relay_connected
             and self._twitch_live
@@ -188,7 +259,12 @@ class LiveGate:
             status_text = "Live: captions on"
         elif is_live:
             tray_state = TrayState.LIVE
-            status_text = "Captions on (turned on by hand)"
+            if self._manual:
+                status_text = "Captions on (turned on by hand)"
+            elif self._obs_error is not None:
+                status_text = f"Captions on (PRISM is open; {self._obs_error})"
+            else:
+                status_text = "Captions on (PRISM is open)"
         elif self._relay_yielding:
             tray_state = TrayState.NOT_LIVE
             status_text = "Not live (HorseDoor Live is running on another PC)"
@@ -207,6 +283,7 @@ class LiveGate:
             is_live=is_live,
             stream_live=stream_live,
             manual=self._manual,
+            app_open=self._app_open,
             tray_state=tray_state,
             status_text=status_text,
             error_reason=error_reason,
@@ -224,7 +301,11 @@ class LiveGate:
         change_cb = self._on_state_change
 
         if entered_live:
-            logger.info("Live gate opened (%s)", "OBS streaming and Twitch live" if snap.stream_live else "manual captions")
+            if snap.stream_live:
+                reason = "OBS streaming and Twitch live"
+            else:
+                reason = "manual captions" if snap.manual else "PRISM is open"
+            logger.info("Live gate opened (%s)", reason)
         elif exited_live:
             self._last_live_exit_monotonic = time.monotonic()
             logger.info(

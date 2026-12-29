@@ -44,6 +44,21 @@ class SpeechEngine(ABC):
         """Return queued audio seconds and the last decode's real-time factor."""
         return 0.0, 0.0
 
+    @property
+    def is_capturing(self) -> bool:
+        """False when a started engine is getting no sound, so it needs a restart."""
+        return True
+
+    @property
+    def utterance_age(self) -> float:
+        """Seconds since the caption being emitted began to be spoken."""
+        return 0.0
+
+    @property
+    def quiet_opening(self) -> float:
+        """Seconds of sound just before that caption that may have been its first words, said softly."""
+        return 0.0
+
     @abstractmethod
     def start(self, device_id: str | None = None) -> None:
         """Start capturing and transcribing from the selected microphone."""

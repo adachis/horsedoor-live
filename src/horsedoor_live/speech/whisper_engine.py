@@ -314,6 +314,8 @@ class WhisperEngine(SpeechEngine):
 
         self._next_id = 0
         self._open_uid: int | None = None
+        self._utterance_began_at: float | None = None
+        self._quiet_opening = 0.0
         self._utterance_frames: list[np.ndarray] = []
         self._utterance_samples = 0
         self._silent_samples = 0
@@ -334,6 +336,20 @@ class WhisperEngine(SpeechEngine):
     def is_running(self) -> bool:
         with self._state_lock:
             return self._worker_thread is not None and self._worker_thread.is_alive() and not self._stop_event.is_set()
+
+    @property
+    def utterance_age(self) -> float:
+        with self._state_lock:
+            return 0.0 if self._utterance_began_at is None else max(0.0, time.monotonic() - self._utterance_began_at)
+
+    @property
+    def quiet_opening(self) -> float:
+        with self._state_lock:
+            return self._quiet_opening
+
+    @property
+    def is_capturing(self) -> bool:
+        return self.is_running and self._mic.is_receiving
 
     @property
     def active_device(self) -> str | None:
@@ -703,6 +719,7 @@ class WhisperEngine(SpeechEngine):
         if vad is None:
             return
         pre_roll: deque[np.ndarray] = deque(maxlen=self._pre_roll_frames)
+        maybe_speech: deque[bool] = deque(maxlen=self._pre_roll_frames)
         remainder = np.zeros(0, dtype=np.float32)
         last_interim_at = time.monotonic()
 
@@ -741,6 +758,16 @@ class WhisperEngine(SpeechEngine):
                                 self._open_uid = self._next_id
                                 self._utterance_frames = list(pre_roll) + [frame]
                                 self._utterance_samples = sum(f.size for f in self._utterance_frames)
+                                self._utterance_began_at = (
+                                    time.monotonic()
+                                    # From this frame, not the quiet kept from before it.
+                                    - (frame.size + total - offset) / self._sample_rate
+                                    - self._audio_queue.qsize() * 0.1
+                                )
+                                self._quiet_opening = (
+                                    (len(maybe_speech) - maybe_speech.index(True)) * frame.size / self._sample_rate
+                                    if any(maybe_speech) else 0.0
+                                )
                                 self._silent_samples = 0
                                 self._utterance_peak_rms = max(
                                     [frame_rms]
@@ -753,9 +780,11 @@ class WhisperEngine(SpeechEngine):
                                 self._utterance_transcribed = False
                                 self._final_emitted = False
                             pre_roll.clear()
+                            maybe_speech.clear()
                             last_interim_at = time.monotonic()
                         else:
                             pre_roll.append(frame)
+                            maybe_speech.append(prob >= self._vad_neg_threshold)
                     else:
                         with self._state_lock:
                             self._utterance_frames.append(frame)

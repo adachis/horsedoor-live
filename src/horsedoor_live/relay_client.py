@@ -26,6 +26,8 @@ logger = logging.getLogger("horsedoor_live.relay")
 _REPLACED_CLOSE_CODE = 4000
 _BACKOFF_RESET_SECONDS = 60.0
 _LIVE_RETRY_SECONDS = 5.0
+_ASK_MIN_SECONDS = 1.0
+_ASK_MAX_SECONDS = 30.0
 # A dropped network path can leave a connection that looks open, and captions sent into it are lost.
 # The timeout leaves room for a PC that stalls for a few seconds while a game loads.
 _KEEPALIVE_INTERVAL_SECONDS = 5.0
@@ -44,6 +46,7 @@ class RelayClient:
         app_version: str = __version__,
         on_snap: Callable[..., Awaitable[Any]] | None = None,
         on_room: Callable[[str], None] | None = None,
+        can_caption: Callable[[], bool] | None = None,
         status_interval: float = STATUS_HEARTBEAT_SECONDS,
         ping_interval: float = RELAY_PING_INTERVAL_SECONDS,
         backoff_min: float = BACKOFF_MIN_SECONDS,
@@ -55,6 +58,7 @@ class RelayClient:
         self._app_version = app_version
         self._on_snap = on_snap
         self._on_room = on_room
+        self._can_caption = can_caption or (lambda: True)
         self._status_interval = status_interval
         self._ping_interval = ping_interval
         self._backoff_min = backoff_min
@@ -65,6 +69,7 @@ class RelayClient:
         self._stop_event = asyncio.Event()
         self._reconnect_event = asyncio.Event()
         self._yielding = False
+        self._app_was_open = False
         self._loop: asyncio.AbstractEventLoop | None = None
         self._room: str | None = None
 
@@ -110,30 +115,72 @@ class RelayClient:
     def notify_gate_change(self, snapshot: GateSnapshot) -> None:
         """Send an immediate status update or wake a connection that yielded."""
         loop = self._loop
-        wants_relay = snapshot.obs_streaming or snapshot.manual
-        if loop is not None and loop.is_running() and (self._ws is not None or wants_relay):
-            loop.call_soon_threadsafe(self._on_gate_change, wants_relay)
+        if loop is not None and loop.is_running():
+            loop.call_soon_threadsafe(self._on_gate_change, snapshot)
 
-    def _on_gate_change(self, wants_relay: bool) -> None:
-        if self._yielding and wants_relay:
-            self._reconnect_event.set()
+    def _on_gate_change(self, snapshot: GateSnapshot) -> None:
+        if self._yielding:
+            if self._should_resume(snapshot):
+                self._reconnect_event.set()
         elif self._ws is not None:
             asyncio.create_task(self.send_status())
 
-    async def _wait_while_replaced(self) -> None:
+    def _should_resume(self, snapshot: GateSnapshot) -> bool:
+        """After giving way, take the relay back only for a stream, a click, or PRISM being opened."""
+        opened = snapshot.app_open and not self._app_was_open
+        self._app_was_open = snapshot.app_open
+        return snapshot.obs_streaming or snapshot.manual or opened
+
+    async def _wait_while_replaced(self, snapshot: GateSnapshot) -> None:
+        self._app_was_open = snapshot.app_open
         self._yielding = True
         try:
             logger.info("Yielding relay connection to another PC")
             self._gate.update_relay(yielding=True)
             # Observe a local start that raced the disconnect, even if its callback ran earlier.
-            snapshot = self._gate.snapshot()
-            if not (snapshot.obs_streaming or snapshot.manual):
-                await self._reconnect_event.wait()
+            if not self._should_resume(self._gate.snapshot()):
+                await self._wait_for_a_reason_to_resume()
         finally:
             self._yielding = False
             self._gate.update_relay(yielding=False)
         if not self._stop_event.is_set():
             logger.info("Resuming relay connection after yielding")
+
+    async def _wait_for_a_reason_to_resume(self) -> None:
+        """Wait for something to happen here, or, with PRISM open, for the other PC to stop captioning."""
+        delay = _ASK_MIN_SECONDS
+        while True:
+            try:
+                await asyncio.wait_for(self._reconnect_event.wait(), timeout=delay)
+                return
+            except asyncio.TimeoutError:
+                pass
+            if not self._gate.snapshot().app_open:
+                continue
+            delay = min(_ASK_MAX_SECONDS, delay * 2)
+            asking = asyncio.create_task(self._other_pc_is_idle())
+            acting = asyncio.create_task(self._reconnect_event.wait())
+            try:
+                await asyncio.wait({asking, acting}, return_when=asyncio.FIRST_COMPLETED)
+                if self._reconnect_event.is_set() or (asking.done() and asking.result()):
+                    return
+            finally:
+                asking.cancel()
+                acting.cancel()
+
+    async def _other_pc_is_idle(self) -> bool:
+        """Ask the relay whether the PC that took over is captioning.  This never disturbs that PC."""
+        try:
+            async with websockets.connect(
+                self._get_url(),
+                additional_headers={"Authorization": f"Bearer {self._get_token()}", "X-HorseDoor-Ask": "idle"},
+                close_timeout=_CLOSE_TIMEOUT_SECONDS,
+            ):
+                return False
+        except InvalidStatus as exc:
+            return getattr(exc.response, "status_code", None) == 200
+        except Exception:
+            return False
 
     async def _wait_to_retry(self, delay: float, *, sooner_when_live: bool) -> bool:
         """Wait before reconnecting.  Returns True when something asked to reconnect now."""
@@ -143,7 +190,7 @@ class RelayClient:
             limit = delay
             if sooner_when_live:
                 snapshot = self._gate.snapshot()
-                if snapshot.obs_streaming or snapshot.manual:
+                if snapshot.wants_relay:
                     limit = min(delay, _LIVE_RETRY_SECONDS)
             remaining = limit - (loop.time() - started)
             if remaining <= 0:
@@ -174,17 +221,29 @@ class RelayClient:
         return await self.send_json(
             {
                 "type": "status",
+                "obs_connected": snap.obs_connected,
                 "obs_streaming": snap.obs_streaming,
                 "twitch_live": snap.twitch_live,
+                "captions": snap.wants_relay and self._can_caption(),
                 "app_version": self._app_version,
             }
         )
 
-    async def send_interim(self, utterance_id: int, text: str) -> bool:
-        return await self.send_json({"type": "interim", "id": utterance_id, "text": text})
+    async def send_interim(
+        self, utterance_id: int, text: str, *, age: float = 0.0, on_stream: bool | None = None
+    ) -> bool:
+        return await self._send_caption("interim", utterance_id, text, age, on_stream)
 
-    async def send_final(self, utterance_id: int, text: str) -> bool:
-        return await self.send_json({"type": "final", "id": utterance_id, "text": text})
+    async def send_final(
+        self, utterance_id: int, text: str, *, age: float = 0.0, on_stream: bool | None = None
+    ) -> bool:
+        return await self._send_caption("final", utterance_id, text, age, on_stream)
+
+    async def _send_caption(self, kind: str, utterance_id: int, text: str, age: float, on_stream: bool | None) -> bool:
+        # When PRISM can't say whether the words were on stream, the server works it out from their age.
+        return await self.send_json(
+            {"type": kind, "id": utterance_id, "text": text, "age_ms": round(age * 1000), "on_stream": on_stream}
+        )
 
     async def send_frame(self, jpeg_b64: str, taken_at: str, req: str | None = None) -> bool:
         payload: dict[str, Any] = {
@@ -350,7 +409,7 @@ class RelayClient:
             if replaced:
                 snapshot = self._gate.snapshot()
                 if not (snapshot.obs_streaming or snapshot.manual):
-                    await self._wait_while_replaced()
+                    await self._wait_while_replaced(snapshot)
                     delay = self._backoff_min
                     continue
 

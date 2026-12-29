@@ -11,13 +11,16 @@ import time
 import wave
 from concurrent.futures import CancelledError
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 import numpy as np
 
 from . import __version__
 from .constants import (
     BACKOFF_MAX_SECONDS,
+    MIC_RETRY_MAX_SECONDS,
+    MIC_RETRY_MIN_SECONDS,
+    PRISM_CHECK_SECONDS,
     SETTINGS_BACKUP_INITIAL_DELAY_SECONDS,
     SETTINGS_BACKUP_INTERVAL_SECONDS,
     UPDATE_CHECK_INTERVAL_SECONDS,
@@ -44,6 +47,7 @@ from .speech.fake_engine import FakeSpeechEngine
 from .speech.filter import CaptionPipeline
 from .speech.none_engine import NoSpeechEngine
 from .speech.whisper_engine import WhisperEngine
+from .streaming_app import PrismWatcher
 from .ui.backups_window import open_backups_window
 from .ui.settings_window import open_settings_window
 from .ui.tray import TrayController
@@ -330,6 +334,11 @@ class HorseDoorApp:
         self._stop_requested = threading.Event()
         self._speech_wakeup: asyncio.Event | None = None
         self._pending_live_start = False
+        self._prism_open = False
+        self._prism_watcher = PrismWatcher(self._on_prism_change)
+        self._follow_lock = threading.Lock()
+        self._mic_retry_at = 0.0
+        self._mic_retry_delay = MIC_RETRY_MIN_SECONDS
         self._backups_window_lock = threading.Lock()
         self._backups_window_open = False
         self._backup_manager = (
@@ -346,6 +355,7 @@ class HorseDoorApp:
             get_url=self._get_relay_url,
             get_token=self._secrets.get_relay_token,
             app_version=__version__,
+            can_caption=self._can_caption,
         )
         self._obs = ObsClient(
             gate=self._gate,
@@ -470,18 +480,23 @@ class HorseDoorApp:
     def _emit_interim(self, uid: int, text: str) -> None:
         loop = self._loop
         if loop is not None and loop.is_running():
-            loop.call_soon_threadsafe(lambda: asyncio.create_task(self._relay.send_interim(uid, text)))
+            spoken = self._when_spoken()
+            loop.call_soon_threadsafe(lambda: asyncio.create_task(self._relay.send_interim(uid, text, **spoken)))
+
+    def _when_spoken(self) -> dict[str, Any]:
+        age = self._engine.utterance_age
+        return {"age": age, "on_stream": self._gate.on_stream(time.monotonic() - age, self._engine.quiet_opening)}
 
     def _emit_final(self, uid: int, text: str) -> None:
         loop = self._loop
         if loop is not None and loop.is_running():
-            loop.call_soon_threadsafe(lambda: asyncio.create_task(self._relay.send_final(uid, text)))
+            spoken = self._when_spoken()
+            loop.call_soon_threadsafe(lambda: asyncio.create_task(self._relay.send_final(uid, text, **spoken)))
 
     def _on_enter_live(self) -> None:
         if self._gate.stream_live:
             self._overload.start()
         with self._settings_lock:
-            mic_device = self._settings.mic_device
             captions_mode = self._settings.captions_mode
 
         if (
@@ -494,11 +509,25 @@ class HorseDoorApp:
             self._wake_speech_prepare()
             logger.info("Speech assets still downloading; deferring caption engine start")
         else:
-            try:
-                self._engine.start(mic_device)
-            except Exception as exc:
-                logger.warning("Failed to start microphone capture (%s: %s)", type(exc).__name__, str(exc)[:200])
+            self._start_engine()
         self._screenshots.wake()
+
+    def _start_if_waiting_for(self, mode: str) -> None:
+        """Start captions that waited for a download, unless Settings has moved on to another model."""
+        with self._settings_lock:
+            current = self._settings.captions_mode
+        if self._pending_live_start and current == mode:
+            self._pending_live_start = False
+            self._start_engine()
+            self._relay.notify_gate_change(self._gate.snapshot())
+
+    def _start_engine(self) -> None:
+        with self._settings_lock:
+            mic_device = self._settings.mic_device
+        try:
+            self._engine.start(mic_device)
+        except Exception as exc:
+            logger.warning("Failed to start microphone capture (%s: %s)", type(exc).__name__, str(exc)[:200])
 
     def _on_exit_live(self) -> None:
         t0 = time.monotonic()
@@ -514,14 +543,61 @@ class HorseDoorApp:
         logger.info("Microphone closed in %.3fs", elapsed)
 
     def _on_gate_change(self, snapshot) -> None:
-        # A stream can start or end while manual captions keep the microphone open.
-        if snapshot.manual:
+        # A stream can start or end while PRISM or manual captions keep the microphone open.
+        if snapshot.manual or snapshot.app_open:
             if snapshot.stream_live:
                 self._overload.start()
             else:
                 self._overload.stop()
         self._relay.notify_gate_change(snapshot)
         self._tray.update_gate(snapshot)
+
+    def _on_prism_change(self, is_open: bool) -> None:
+        self._prism_open = is_open
+        self._follow_prism()
+
+    def _follow_prism(self) -> None:
+        """Keep captions on while PRISM is open, unless Captions is set to Off."""
+        # PRISM opening and a saved setting can arrive together; the later one must win.
+        with self._follow_lock:
+            with self._settings_lock:
+                wanted = self._settings.captions_mode != "off"
+            self._gate.set_app_open(self._prism_open and wanted)
+
+    def _can_caption(self) -> bool:
+        return not self._pending_live_start and self._mic_retry_at == 0.0
+
+    def _keep_mic_working(self, now: float) -> None:
+        """Restart captions that are on but hear nothing, such as after a microphone was unplugged."""
+        if not self._gate.is_live or self._pending_live_start or self._engine.is_capturing:
+            recovered = self._mic_retry_at != 0.0
+            self._mic_retry_at = 0.0
+            self._mic_retry_delay = MIC_RETRY_MIN_SECONDS
+            if recovered:
+                self._relay.notify_gate_change(self._gate.snapshot())
+            return
+        if self._mic_retry_at == 0.0:
+            self._mic_retry_at = now + self._mic_retry_delay
+            # Another PC with PRISM open may have a microphone that works, so say so now.
+            self._relay.notify_gate_change(self._gate.snapshot())
+        if now < self._mic_retry_at:
+            return
+        self._mic_retry_delay = min(MIC_RETRY_MAX_SECONDS, self._mic_retry_delay * 2)
+        self._mic_retry_at = now + self._mic_retry_delay
+        logger.warning("No sound from the microphone; restarting captions")
+        self._gate.run_if_live(self._start_engine)
+        if self._engine.is_capturing:
+            self._mic_retry_at = 0.0
+            self._relay.notify_gate_change(self._gate.snapshot())
+
+    async def _prism_loop(self) -> None:
+        while not self._stop_requested.is_set():
+            try:
+                await asyncio.to_thread(self._prism_watcher.poll)
+                await asyncio.to_thread(self._keep_mic_working, time.monotonic())
+            except Exception as exc:
+                logger.warning("PRISM check failed (%s)", type(exc).__name__)
+            await asyncio.sleep(PRISM_CHECK_SECONDS)
 
     def _get_load_obs(self) -> ObsLoadStats | None:
         loop = self._loop
@@ -545,38 +621,56 @@ class HorseDoorApp:
         """Open the tkinter Settings dialog and apply saved changes."""
         with self._settings_lock:
             current = self._settings
+        old_token = self._secrets.get_relay_token()
+        old_password = self._secrets.get_obs_password()
 
         def _apply(updated: Settings) -> None:
-            with self._settings_lock:
-                old_mode = self._settings.captions_mode
-                self._settings = updated
             save_settings(updated, self._settings_path)
             target_exe = get_launcher_path(self._base_dir)
             if target_exe.exists():
                 sync_startup_shortcut(updated.start_with_windows, target_exe)
 
-            if self._speech_engine_factory is None and updated.captions_mode != old_mode:
-                try:
-                    self._engine.stop()
-                except Exception:
-                    pass
-                self._engine = self._build_speech_engine(updated.captions_mode)
-                self._engine.set_callbacks(self._pipeline.handle_interim, self._pipeline.handle_final)
-                if updated.captions_mode == "off":
+            # A start or a retry may be under way.  Let it finish, or it could open the microphone on
+            # the engine that is being replaced here, or load a model that was just switched away from.
+            with self._gate.exclusive():
+                with self._settings_lock:
+                    old = self._settings
+                    self._settings = updated
+                mode_changed = self._speech_engine_factory is None and updated.captions_mode != old.captions_mode
+                if mode_changed:
+                    try:
+                        self._engine.stop()
+                    except Exception:
+                        pass
+                    self._engine = self._build_speech_engine(updated.captions_mode)
+                    self._engine.set_callbacks(self._pipeline.handle_interim, self._pipeline.handle_final)
                     self._pending_live_start = False
-                    self._on_speech_status("Speech off")
-                elif self._gate.is_live:
-                    if self._are_speech_assets_ready(updated.captions_mode):
-                        try:
-                            self._engine.start(updated.mic_device)
-                        except Exception as exc:
-                            logger.warning("Failed to start speech engine (%s)", type(exc).__name__)
-                    else:
-                        self._pending_live_start = True
+                    if updated.captions_mode == "off":
+                        self._on_speech_status("Speech off")
+                    elif self._gate.is_live:
+                        if self._are_speech_assets_ready(updated.captions_mode):
+                            self._start_engine()
+                        else:
+                            self._pending_live_start = True
+            if mode_changed:
                 self._wake_speech_prepare()
 
-            self._relay.request_reconnect()
-            self._obs.request_reconnect()
+            self._follow_prism()
+            # Reconnecting the relay restarts captions, which also picks up a new microphone.  Saving
+            # without changing any of that leaves working captions alone.
+            snapshot = self._gate.snapshot()
+            if (
+                not snapshot.relay_connected
+                or (updated.relay_url, updated.mic_device) != (old.relay_url, old.mic_device)
+                or self._secrets.get_relay_token() != old_token
+            ):
+                self._relay.request_reconnect()
+            if (
+                not snapshot.obs_connected
+                or updated.obs_url != old.obs_url
+                or self._secrets.get_obs_password() != old_password
+            ):
+                self._obs.request_reconnect()
 
         open_settings_window(
             current,
@@ -673,7 +767,6 @@ class HorseDoorApp:
             self._speech_wakeup.clear()
             with self._settings_lock:
                 mode = self._settings.captions_mode
-                mic_device = self._settings.mic_device
 
             if mode == "off" or self._speech_engine_factory is not None:
                 if mode == "off":
@@ -684,9 +777,7 @@ class HorseDoorApp:
             try:
                 await asyncio.to_thread(self._assets.prepare_for_captions, mode)
                 retry_delay = 30.0
-                if self._pending_live_start and self._gate.is_live:
-                    self._pending_live_start = False
-                    await asyncio.to_thread(self._engine.start, mic_device)
+                await asyncio.to_thread(self._gate.run_if_live, lambda: self._start_if_waiting_for(mode))
                 await self._speech_wakeup.wait()
             except asyncio.CancelledError:
                 raise
@@ -713,6 +804,7 @@ class HorseDoorApp:
             asyncio.create_task(self._update_loop()),
             asyncio.create_task(self._backup_loop()),
             asyncio.create_task(self._speech_prepare_loop()),
+            asyncio.create_task(self._prism_loop()),
         ]
         try:
             await asyncio.gather(*tasks)
@@ -735,9 +827,13 @@ class HorseDoorApp:
         """Cleanly close mic, networking loops, and tray icon."""
         self._stop_requested.set()
         try:
+            # Stop first, so a speech model that is still loading gives up.  Then close the gate, so
+            # nothing already on its way can open the microphone again.
             self._engine.stop()
-        except Exception:
-            pass
+            self._gate.close()
+            self._engine.stop()
+        except Exception as exc:
+            logger.warning("Failed to stop captions cleanly (%s)", type(exc).__name__)
         self._screenshots.stop()
         self._obs.stop()
         self._relay.stop()

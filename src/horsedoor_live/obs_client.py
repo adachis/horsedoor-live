@@ -134,9 +134,15 @@ class ObsClient:
                 else:
                     delay = self._backoff_min
                     resp = await ws.call(simpleobsws.Request("GetStreamStatus"))
-                    output_active = bool(resp.responseData.get("outputActive", False)) if resp.ok() and resp.responseData else False
+                    status = resp.responseData if resp.ok() and resp.responseData else {}
+                    output_active = bool(status.get("outputActive", False))
+                    duration_ms = status.get("outputDuration")
+                    if type(duration_ms) not in (int, float) or not duration_ms >= 0:
+                        duration_ms = 0
                     logger.info("OBS connected (outputActive=%s)", output_active)
-                    self._gate.update_obs(connected=True, streaming=output_active, clear_error=True)
+                    self._gate.update_obs(
+                        connected=True, streaming=output_active, clear_error=True, streaming_for=duration_ms / 1000
+                    )
 
                     if ws.recv_task is not None:
                         stop_wait = asyncio.create_task(self._stop_event.wait())

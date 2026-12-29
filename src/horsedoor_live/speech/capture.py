@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from collections import deque
 from dataclasses import dataclass
 from typing import Any, Callable, Protocol
@@ -11,7 +12,7 @@ from typing import Any, Callable, Protocol
 import numpy as np
 import sounddevice as sd
 
-from ..constants import TARGET_SAMPLE_RATE
+from ..constants import MIC_STALL_SECONDS, TARGET_SAMPLE_RATE
 
 logger = logging.getLogger("horsedoor_live.mic")
 
@@ -188,11 +189,18 @@ class MicCapture:
         self._buffer: deque[np.ndarray] = deque(maxlen=64)
         self._on_chunk: Callable[[np.ndarray], None] | None = None
         self._device_index: int | None = None
+        self._last_block_at = 0.0
 
     @property
     def is_open(self) -> bool:
         with self._lock:
             return self._is_open and self._stream is not None
+
+    @property
+    def is_receiving(self) -> bool:
+        """True while Windows keeps delivering sound.  A silent room still counts; an unplugged mic doesn't."""
+        with self._lock:
+            return self.is_open and time.monotonic() - self._last_block_at < MIC_STALL_SECONDS
 
     @property
     def buffered_chunks(self) -> int:
@@ -255,6 +263,7 @@ class MicCapture:
                 with self._lock:
                     if not self._is_open:
                         return
+                    self._last_block_at = time.monotonic()
                     chunk = resample_to_16k_mono(indata, self._source_rate)
                     if chunk.size == 0:
                         return
@@ -300,6 +309,7 @@ class MicCapture:
                     )
                     self._stream = stream
                     self._is_open = True
+                    self._last_block_at = time.monotonic()
                     stream.start()
                     channels = attempt_channels
                     break

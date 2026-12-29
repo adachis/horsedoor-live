@@ -1,9 +1,11 @@
 """Exercise replacement and retry behavior against a local WebSocket server."""
 
 import asyncio
+import json
 import logging
 import threading
 from contextlib import AsyncExitStack, asynccontextmanager
+from http import HTTPStatus
 
 import pytest
 import pytest_asyncio
@@ -24,12 +26,22 @@ async def eventually(predicate, timeout=3):
 
 
 class NewestWinsRelay:
+    """The server's rules: the newest PC wins, and a PC that gave way can ask whether that one is idle."""
+
     def __init__(self):
         self.current = None
+        self.captions = None
         self.arrivals = []
+
+    def answer(self, connection, request):
+        if request.headers.get("X-HorseDoor-Ask") != "idle":
+            return None
+        idle = self.current is None or self.captions is False
+        return connection.respond(HTTPStatus.OK if idle else HTTPStatus.CONFLICT, "")
 
     async def handle(self, connection):
         previous, self.current = self.current, connection
+        self.captions = None
         self.arrivals.append((connection.request.path, asyncio.get_running_loop().time()))
         if previous is not None:
             await previous.close(4000, "replaced")
@@ -37,7 +49,13 @@ class NewestWinsRelay:
             await connection.send('{"type":"hello","twitch_live":true}')
         except ConnectionClosed:
             pass
-        await connection.wait_closed()
+        try:
+            async for raw in connection:
+                message = json.loads(raw)
+                if message["type"] == "status" and self.current is connection:
+                    self.captions = message["captions"]
+        except ConnectionClosed:
+            pass
         if self.current is connection:
             self.current = None
 
@@ -65,7 +83,7 @@ class NewestWinsRelay:
 @pytest_asyncio.fixture
 async def relay():
     server = NewestWinsRelay()
-    async with websockets.serve(server.handle, "127.0.0.1", 0) as socket:
+    async with websockets.serve(server.handle, "127.0.0.1", 0, process_request=server.answer) as socket:
         server.url = f"ws://127.0.0.1:{socket.sockets[0].getsockname()[1]}"
         yield server
 
@@ -323,7 +341,7 @@ async def test_obs_restart_midstream_and_relay_restart_while_yielding():
     probe.close()
 
     server = NewestWinsRelay()
-    srv1 = await websockets.serve(server.handle, "127.0.0.1", port)
+    srv1 = await websockets.serve(server.handle, "127.0.0.1", port, process_request=server.answer)
     gate = LiveGate()
     gate.update_obs(connected=True, streaming=True)
     client = RelayClient(
@@ -345,7 +363,7 @@ async def test_obs_restart_midstream_and_relay_restart_while_yielding():
         # Relay restarts while this PC yields; yielding PC stays idle and does not reconnect yet.
         srv1.close()
         await srv1.wait_closed()
-        srv2 = await websockets.serve(server.handle, "127.0.0.1", port)
+        srv2 = await websockets.serve(server.handle, "127.0.0.1", port, process_request=server.answer)
         try:
             await asyncio.sleep(0.25)
             assert len(server.arrivals) == 1

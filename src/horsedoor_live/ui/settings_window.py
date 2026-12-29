@@ -283,15 +283,22 @@ def open_settings_window(
     speech_status_label.pack(fill="x", pady=(0, 16))
 
     unsubscribe_status: list[Callable[[], None] | None] = [None]
+    status_timer: list[str | None] = [None]
     if subscribe_speech_status is not None:
+        # Status arrives from other threads.  Calling Tk from one of those waits for this window,
+        # which may itself be waiting for that thread while it saves, so only leave a note here.
+        latest_status: list[str | None] = [None]
+
         def _on_status_update(new_text: str) -> None:
-            try:
-                if root.winfo_exists():
-                    root.after(0, lambda: speech_status_var.set(new_text))
-            except tk.TclError:
-                pass
+            latest_status[0] = new_text
+
+        def _show_latest_status() -> None:
+            if latest_status[0] is not None:
+                speech_status_var.set(latest_status[0])
+            status_timer[0] = root.after(200, _show_latest_status)
 
         unsubscribe_status[0] = subscribe_speech_status(_on_status_update)
+        status_timer[0] = root.after(200, _show_latest_status)
 
     # Relay URL
     tk.Label(
@@ -343,6 +350,9 @@ def open_settings_window(
             except Exception:
                 pass
             unsubscribe_status[0] = None
+        if status_timer[0] is not None:
+            root.after_cancel(status_timer[0])
+            status_timer[0] = None
         if root.winfo_exists():
             root.destroy()
 
